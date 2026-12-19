@@ -1,0 +1,79 @@
+#![cfg(feature = "wgpu-backend")]
+use gpu::*;
+
+#[test]
+#[ignore = "requires graphics adapter"]
+fn shader_failure_is_recoverable() -> Result<()> {
+    let (d, mut q) = Device::open()?;
+    assert!(matches!(
+        d.create_shader("bad shader syntax"),
+        Err(Error::Backend(_))
+    ));
+    let t = d.create_texture(TextureDesc {
+        width: 3,
+        height: 2,
+        format: Format::Rgba8,
+        usage: TextureUsage::Color,
+    })?;
+    let mut e = d.encoder();
+    e.begin_render(RenderDesc {
+        color: Target::Texture(&t),
+        depth: None,
+        clear: [1., 0., 0., 1.],
+    })?;
+    assert_eq!(e.draw_indexed(3), Err(Error::Invalid("missing pipeline")));
+    e.end_render()?;
+    q.submit(e.finish()?)?.wait()?;
+    assert_eq!(q.read_rgba(&t)?, [255, 0, 0, 255].repeat(6));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires graphics adapter"]
+fn compact_rows() -> Result<()> {
+    let (d, mut q) = Device::open()?;
+    let t = d.create_texture(TextureDesc {
+        width: 3,
+        height: 2,
+        format: Format::Rgba8,
+        usage: TextureUsage::Sampled,
+    })?;
+    let b = d.create_buffer(BufferDesc {
+        size: 24,
+        usage: Usage::Staging,
+    })?;
+    q.write_buffer(&b, 0, &[255; 24])?;
+    let mut e = d.encoder();
+    e.copy_to_texture(&b, 0, &t, 12)?;
+    e.transition(&t, Access::TransferWrite, Access::ShaderRead)?;
+    q.submit(e.finish()?)?.wait()?;
+    q.drain()
+}
+
+#[test]
+#[ignore = "requires graphics adapter"]
+fn unused_vertex_binding_still_clears() -> Result<()> {
+    let (d, mut q) = Device::open()?;
+    let t = d.create_texture(TextureDesc {
+        width: 4,
+        height: 4,
+        format: Format::Rgba8,
+        usage: TextureUsage::Color,
+    })?;
+    let b = d.create_buffer(BufferDesc {
+        size: 64,
+        usage: Usage::Vertex,
+    })?;
+    let mut e = d.encoder();
+    e.begin_render(RenderDesc {
+        color: Target::Texture(&t),
+        depth: None,
+        clear: [0., 1., 0., 1.],
+    })?;
+    e.bind_vertex_buffer(&b)?;
+    e.end_render()?;
+    drop(b);
+    q.submit(e.finish()?)?.wait()?;
+    assert_eq!(q.read_rgba(&t)?, [0, 255, 0, 255].repeat(16));
+    Ok(())
+}
