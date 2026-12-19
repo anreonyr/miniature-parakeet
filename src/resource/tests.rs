@@ -1,9 +1,8 @@
 use super::{
-    recording::{Event, Recording},
-    state::State,
+    recording::{Recording, RecordingError, RecordingEvent},
+    state::{Access::*, Action, StateError},
     Resource, Resources,
 };
-use crate::{Access::*, Result};
 use std::rc::Rc;
 
 #[test]
@@ -34,58 +33,147 @@ fn identity_belongs_to_the_logical_record() {
 
 #[test]
 fn independent_local_transitions() {
-    let start = Recording::START;
-    let pending = start.successor(Event::Upload(VertexRead)).unwrap();
-    assert!(!pending.can_finish());
-    assert!(pending.successor(Event::Use(VertexRead)).is_err());
-    assert!(pending.successor(Event::Barrier(IndexRead)).is_err());
-    assert!(pending.successor(Event::Upload(VertexRead)).is_err());
-    let ready = pending.successor(Event::Barrier(VertexRead)).unwrap();
-    assert!(ready.can_finish());
-    assert!(ready.successor(Event::Barrier(VertexRead)).is_err());
-    assert_eq!(pending.access(), TransferWrite);
-    assert_eq!(ready.access(), VertexRead);
-    assert!(State::NEW.successor(VertexRead).is_none());
-    let written = State::NEW.successor(pending.access()).unwrap();
+    let (pending, write_action) = Recording::default()
+        .successor(RecordingEvent::Upload)
+        .unwrap();
+    assert_eq!(pending.finish(), Err(RecordingError::UnfinishedUpload));
     assert_eq!(
-        written.successor(ready.access()).unwrap().access(),
-        VertexRead
+        pending.successor(RecordingEvent::Use(Action::Read)),
+        Err(RecordingError::MissingBarrierBeforeUse)
     );
-    assert!(!State::FRAME.initialized());
-    assert!(State::FRAME.successor(Present).is_none());
-    let shown = State::FRAME
-        .successor(ColorWrite)
+    assert_eq!(
+        pending.successor(RecordingEvent::Upload),
+        Err(RecordingError::PreviousUploadNeedsBarrier)
+    );
+    let (ready, read_action) = pending.successor(RecordingEvent::Barrier).unwrap();
+    assert!(ready.finish().is_ok());
+    assert_eq!(
+        ready.successor(RecordingEvent::Barrier),
+        Err(RecordingError::NoPendingUpload)
+    );
+    assert_eq!(write_action, Action::Write);
+    assert_eq!(read_action, Action::Read);
+
+    assert_eq!(
+        Empty.successor(Action::Read),
+        Err(StateError::ReadBeforeWrite)
+    );
+    let written = Empty.successor(write_action).unwrap();
+    assert_eq!(written.successor(read_action), Ok(Read));
+    assert!(!Empty.initialized());
+    assert_eq!(
+        Empty.successor(Action::Present),
+        Err(StateError::PresentWithoutWrite)
+    );
+    let shown = Empty
+        .successor(Action::Write)
         .unwrap()
-        .successor(Present)
+        .successor(Action::Present)
         .unwrap();
     assert!(shown.initialized());
-    assert!(shown.successor(ColorWrite).is_none());
+    assert_eq!(shown, Presented);
+    assert_eq!(
+        shown.successor(Action::Write),
+        Err(StateError::AlreadyPresented)
+    );
 }
 
 #[test]
-fn partial_draw_is_not_recorded() -> Result<()> {
+fn partial_draw_is_not_recorded() -> Result<(), Box<dyn std::error::Error>> {
     let owner = Rc::new(());
     let make = || Resource::create(&owner, Rc::new(()));
     let (src, vertices, indices) = (make(), make(), make());
     let mut write = Resources::default();
-    write.record(&src, 0, TransferWrite)?;
+    write.step(&src, 0, RecordingEvent::Use(Action::Write))?;
     write.prepare()?.commit();
+
     let mut recording = Resources::default();
-    recording.upload(&src, &indices, 0, IndexRead)?;
-    let reads = [(&vertices, VertexRead), (&indices, IndexRead)];
-    assert!(recording.draw(1, reads).is_err());
-    recording.barrier(&indices, 2, IndexRead)?;
+    recording.step_all(
+        0,
+        [
+            (&indices, RecordingEvent::Upload),
+            (&src, RecordingEvent::Use(Action::Read)),
+        ],
+    )?;
+    let reads = [
+        (&vertices, RecordingEvent::Use(Action::Read)),
+        (&indices, RecordingEvent::Use(Action::Read)),
+    ];
+    assert_eq!(
+        recording.step_all(1, reads).err(),
+        Some(RecordingError::MissingBarrierBeforeUse)
+    );
+    recording.step(&indices, 2, RecordingEvent::Barrier)?;
     recording.finish()?;
     let prepared = recording.prepare()?;
     assert!(!prepared.plan().iter().any(|d| d.id == vertices.id()));
     drop(prepared);
-    assert_eq!(indices.last(), Undefined);
-    assert_eq!(src.last(), TransferWrite);
+    assert_eq!(indices.last(), Empty);
+    assert_eq!(src.last(), Written);
     Ok(())
 }
 
-// Explore the product of the original 0.3.0 summary and the new transitions.
-// Histories with the same two states have identical future behavior.
+#[test]
+fn single_resource_transition_publishes_only_on_commit() {
+    let owner = Rc::new(());
+    let color = Resource::create(&owner, Rc::new(()));
+    assert_eq!(
+        color.transition(0, Action::Read).err(),
+        Some(StateError::ReadBeforeWrite)
+    );
+    let (dep, update) = color.transition(0, Action::Write).unwrap();
+    assert_eq!((dep.from, dep.to), (Empty, Written));
+    assert_eq!(color.last(), Empty);
+    update.commit();
+    assert_eq!(color.last(), Written);
+
+    let (dep, update) = color.transition(0, Action::Read).unwrap();
+    assert_eq!((dep.from, dep.to), (Written, Read));
+    drop(update);
+    assert_eq!(color.last(), Written);
+}
+
+#[test]
+fn step_all_handles_duplicate_resource_in_same_batch() -> Result<(), Box<dyn std::error::Error>> {
+    let owner = Rc::new(());
+    let tex = Resource::create(&owner, Rc::new(()));
+    let buf = Resource::create(&owner, Rc::new(()));
+
+    let mut init = Resources::default();
+    init.step(&tex, 0, RecordingEvent::Use(Action::Write))?;
+    init.step(&buf, 0, RecordingEvent::Use(Action::Write))?;
+    init.prepare()?.commit();
+
+    let mut recording = Resources::default();
+    recording.step_all(
+        0,
+        [
+            (&tex, RecordingEvent::Use(Action::Read)),
+            (&tex, RecordingEvent::Use(Action::Read)),
+        ],
+    )?;
+    assert_eq!(
+        recording
+            .step_all(
+                1,
+                [
+                    (&buf, RecordingEvent::Use(Action::Read)),
+                    (&buf, RecordingEvent::Upload),
+                    (&buf, RecordingEvent::Use(Action::Read)),
+                ],
+            )
+            .err(),
+        Some(RecordingError::MissingBarrierBeforeUse)
+    );
+    recording.finish()?;
+    let prepared = recording.prepare()?;
+    assert_eq!(prepared.plan().len(), 1);
+    assert_eq!(prepared.plan()[0].id, tex.id());
+    assert_eq!(prepared.plan()[0].to, Read);
+    Ok(())
+}
+
+// Explore the product of the original 0.3.0 summary and the reduced 4-state transitions.
 #[test]
 fn upload_and_read_equivalence() {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,74 +182,75 @@ fn upload_and_read_equivalence() {
         writes: bool,
         pending: bool,
         recording: Recording,
-        candidate: Option<State>,
+        candidate: Option<super::state::Access>,
     }
 
-    for read in [VertexRead, IndexRead, ShaderRead] {
-        for initialized in [false, true] {
-            let initial = if initialized {
-                State::NEW
-                    .successor(TransferWrite)
-                    .unwrap()
-                    .successor(read)
-                    .unwrap()
-            } else {
-                State::NEW
-            };
-            let mut seen = vec![Pair {
-                needs_input: false,
-                writes: false,
-                pending: false,
-                recording: Recording::START,
-                candidate: Some(initial),
-            }];
-            let mut cursor = 0;
-            while cursor < seen.len() {
-                let current = seen[cursor];
-                cursor += 1;
-                assert_eq!(current.recording.can_finish(), !current.pending);
-                if !current.pending {
-                    let accepted = !current.needs_input || initialized;
-                    assert_eq!(current.candidate.is_some(), accepted);
-                    if let Some(state) = current.candidate {
-                        assert_eq!(state.initialized(), initialized || current.writes);
-                        let expected = if initialized || current.writes {
-                            read
-                        } else {
-                            Undefined
-                        };
-                        assert_eq!(state.access(), expected);
-                    }
-                }
-                for event in [Event::Upload(read), Event::Barrier(read), Event::Use(read)] {
-                    let mut next = current;
-                    let legal = match event {
-                        Event::Use(_) => {
-                            next.needs_input |= !next.writes;
-                            !current.pending
-                        }
-                        Event::Upload(_) => {
-                            next.pending = true;
-                            next.writes = true;
-                            !current.pending
-                        }
-                        Event::Barrier(_) => {
-                            next.pending = false;
-                            current.pending
-                        }
+    for initialized in [false, true] {
+        let initial = if initialized {
+            Empty
+                .successor(Action::Write)
+                .unwrap()
+                .successor(Action::Read)
+                .unwrap()
+        } else {
+            Empty
+        };
+        let mut seen = vec![Pair {
+            needs_input: false,
+            writes: false,
+            pending: false,
+            recording: Recording::default(),
+            candidate: Some(initial),
+        }];
+        let mut cursor = 0;
+        while cursor < seen.len() {
+            let current = seen[cursor];
+            cursor += 1;
+            assert_eq!(current.recording.finish().is_ok(), !current.pending);
+            if !current.pending {
+                let accepted = !current.needs_input || initialized;
+                assert_eq!(current.candidate.is_some(), accepted);
+                if let Some(access) = current.candidate {
+                    assert_eq!(access.initialized(), initialized || current.writes);
+                    let expected = if initialized || current.writes {
+                        Read
+                    } else {
+                        Empty
                     };
-                    let result = current.recording.successor(event);
-                    assert_eq!(result.is_ok(), legal);
-                    if let Ok(step) = result {
-                        next.recording = step;
-                        next.candidate = current.candidate.and_then(|s| s.successor(step.access()));
-                        if !seen.contains(&next) {
-                            seen.push(next);
-                        }
+                    assert_eq!(access, expected);
+                }
+            }
+            for event in [
+                RecordingEvent::Upload,
+                RecordingEvent::Barrier,
+                RecordingEvent::Use(Action::Read),
+            ] {
+                let mut next = current;
+                let legal = match event {
+                    RecordingEvent::Use(_) => {
+                        next.needs_input |= !next.writes;
+                        !current.pending
+                    }
+                    RecordingEvent::Upload => {
+                        next.pending = true;
+                        next.writes = true;
+                        !current.pending
+                    }
+                    RecordingEvent::Barrier => {
+                        next.pending = false;
+                        current.pending
+                    }
+                };
+                let result = current.recording.successor(event);
+                assert_eq!(result.is_ok(), legal);
+                if let Ok((recording, action)) = result {
+                    next.recording = recording;
+                    next.candidate = current.candidate.and_then(|s| s.successor(action).ok());
+                    if !seen.contains(&next) {
+                        seen.push(next);
                     }
                 }
             }
-            eprintln!("{read:?}, initialized={initialized}: {} pairs", seen.len());
         }
     }
 }

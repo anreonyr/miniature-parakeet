@@ -1,26 +1,28 @@
 //! Per-command use of resources. A trace keeps its resource alive even if empty.
 use super::{
-    recording::{Event, Recording},
+    recording::{Recording, RecordingError, RecordingEvent},
+    state::{Action, Dependency, StateError},
     Resource, ResourceId, Update,
 };
-use crate::{require, Access, Dependency, Result};
 use std::collections::HashMap;
 
 struct Entry {
     resource: Resource,
-    trace: Vec<(usize, Recording)>,
+    current: Recording,
+    trace: Vec<(usize, Action)>,
 }
 
 impl Entry {
-    fn current(&self) -> Recording {
-        self.trace
-            .last()
-            .map_or(Recording::START, |&(_, state)| state)
+    fn new(resource: Resource) -> Self {
+        Self {
+            resource,
+            current: Recording::default(),
+            trace: Vec::new(),
+        }
     }
 
-    fn plan(self, dependencies: &mut Vec<Dependency>) -> Result<Update> {
-        let accesses = self.trace.into_iter().map(|(op, step)| (op, step.access()));
-        self.resource.plan(accesses, dependencies)
+    fn plan(self, dependencies: &mut Vec<Dependency>) -> Result<Update, StateError> {
+        self.resource.plan(self.trace.into_iter(), dependencies)
     }
 }
 
@@ -29,23 +31,22 @@ pub(crate) struct Resources(HashMap<ResourceId, Entry>);
 
 impl Resources {
     fn entry(&mut self, resource: &Resource) -> &mut Entry {
-        self.0.entry(resource.id()).or_insert_with(|| Entry {
-            resource: resource.clone(),
-            trace: Vec::new(),
-        })
+        self.0
+            .entry(resource.id())
+            .or_insert_with(|| Entry::new(resource.clone()))
     }
 
-    fn successor(&self, resource: &Resource, event: Event) -> Result<Recording> {
+    fn current(&self, resource: &Resource) -> Recording {
         self.0
             .get(&resource.id())
-            .map_or(Recording::START, Entry::current)
-            .successor(event)
+            .map_or_else(Recording::default, |entry| entry.current)
     }
 
-    fn append(&mut self, resource: &Resource, op: usize, next: Recording) {
-        let trace = &mut self.entry(resource).trace;
-        if trace.last() != Some(&(op, next)) {
-            trace.push((op, next));
+    fn append(&mut self, resource: &Resource, op: usize, next: Recording, action: Action) {
+        let entry = self.entry(resource);
+        entry.current = next;
+        if entry.trace.last() != Some(&(op, action)) {
+            entry.trace.push((op, action));
         }
     }
 
@@ -53,73 +54,78 @@ impl Resources {
         self.entry(resource);
     }
 
-    pub(crate) fn record(&mut self, resource: &Resource, op: usize, access: Access) -> Result<()> {
-        let next = self.successor(resource, Event::Use(access))?;
-        self.append(resource, op, next);
-        Ok(())
+    /// Pure successor calculation for one or more resource events.
+    /// Validates every local transition (including duplicate IDs in the batch)
+    /// without mutating `self`.
+    pub(crate) fn plan_steps<'a>(
+        &self,
+        events: impl IntoIterator<Item = (&'a Resource, RecordingEvent)>,
+    ) -> Result<StepPlan<'a>, RecordingError> {
+        let mut steps: Vec<(&'a Resource, Recording, Action)> = Vec::new();
+        for (resource, event) in events {
+            let id = resource.id();
+            let current = steps
+                .iter()
+                .rev()
+                .find(|(seen, _, _)| seen.id() == id)
+                .map_or_else(|| self.current(resource), |&(_, state, _)| state);
+            let (next, action) = current.successor(event)?;
+            steps.push((resource, next, action));
+        }
+        Ok(StepPlan(steps))
     }
 
-    pub(crate) fn upload(
-        &mut self,
-        src: &Resource,
-        dst: &Resource,
-        op: usize,
-        destination: Access,
-    ) -> Result<()> {
-        let target = self.successor(dst, Event::Upload(destination))?;
-        self.record(src, op, Access::TransferRead)?;
-        self.append(dst, op, target);
-        Ok(())
+    /// Infallible write-back for a validated `StepPlan`.
+    pub(crate) fn apply_steps(&mut self, op: usize, plan: StepPlan<'_>) {
+        for (resource, next, action) in plan.0 {
+            self.append(resource, op, next, action);
+        }
     }
 
-    pub(crate) fn barrier(
+    #[cfg(test)]
+    pub(crate) fn step(
         &mut self,
         resource: &Resource,
         op: usize,
-        destination: Access,
-    ) -> Result<()> {
-        let next = self.successor(resource, Event::Barrier(destination))?;
-        self.append(resource, op, next);
+        event: RecordingEvent,
+    ) -> Result<(), RecordingError> {
+        let plan = self.plan_steps([(resource, event)])?;
+        self.apply_steps(op, plan);
         Ok(())
     }
 
-    pub(crate) fn draw<'a>(
+    #[cfg(test)]
+    pub(crate) fn step_all<'a>(
         &mut self,
         op: usize,
-        reads: impl IntoIterator<Item = (&'a Resource, Access)>,
-    ) -> Result<()> {
-        // A rejected draw must leave no partial reads, including earlier inputs.
-        let steps = reads
-            .into_iter()
-            .map(|(resource, access)| {
-                let next = self.successor(resource, Event::Use(access))?;
-                Ok((resource, next))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for (resource, next) in steps {
-            self.append(resource, op, next);
+        events: impl IntoIterator<Item = (&'a Resource, RecordingEvent)>,
+    ) -> Result<(), RecordingError> {
+        let plan = self.plan_steps(events)?;
+        self.apply_steps(op, plan);
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self) -> Result<(), RecordingError> {
+        for entry in self.0.values() {
+            entry.current.finish()?;
         }
         Ok(())
     }
 
-    pub(crate) fn finish(&self) -> Result<()> {
-        require(
-            self.0.values().all(|entry| entry.current().can_finish()),
-            "missing barrier",
-        )
-    }
-
-    pub(crate) fn prepare(self) -> Result<Prepared> {
+    pub(crate) fn prepare(self) -> Result<Prepared, StateError> {
         let mut plan = Vec::new();
         let updates = self
             .0
             .into_values()
             .map(|entry| entry.plan(&mut plan))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         plan.sort_by_key(|dep| dep.op);
         Ok(Prepared { plan, updates })
     }
 }
+
+/// Validated local recording transitions ready for infallible write-back.
+pub(crate) struct StepPlan<'a>(Vec<(&'a Resource, Recording, Action)>);
 
 /// Consumed only after acceptance. Dropping the plan publishes nothing.
 pub(crate) struct Prepared {

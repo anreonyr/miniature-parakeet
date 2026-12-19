@@ -1,50 +1,78 @@
-//! One resource's access history. Intermediate states live only in the planner.
-use crate::Access;
+//! Pure 4-state resource lifecycle, dependency edge, and local transition error.
+use super::ResourceId;
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Access {
+    #[default]
+    Empty,
+    Written,
+    Read,
+    Presented,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct State(Access);
+pub(crate) enum Action {
+    Write,
+    Read,
+    Present,
+}
 
-impl State {
-    pub(super) const NEW: Self = Self(Access::Undefined);
-    pub(super) const FRAME: Self = Self(Access::Acquired);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateError {
+    ReadBeforeWrite,
+    PresentWithoutWrite,
+    AlreadyPresented,
+}
 
-    pub(super) fn access(self) -> Access {
-        self.0
+impl fmt::Display for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for StateError {}
+
+/// Access at an operation boundary. op == operation count denotes release to display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dependency {
+    pub id: ResourceId,
+    pub op: usize,
+    pub from: Access,
+    pub to: Access,
+}
+
+impl Access {
+    pub fn initialized(self) -> bool {
+        !matches!(self, Self::Empty)
     }
 
-    pub(super) fn initialized(self) -> bool {
-        use Access::*;
-        match self.0 {
-            Undefined | Acquired => false,
-            TransferRead | TransferWrite | VertexRead | IndexRead | UniformRead | ShaderRead
-            | ColorWrite | DepthWrite | Present | Readback => true,
+    pub(crate) fn successor(self, action: Action) -> Result<Self, StateError> {
+        match (self, action) {
+            (Self::Presented, _) => Err(StateError::AlreadyPresented),
+            (Self::Empty | Self::Written | Self::Read, Action::Write) => Ok(Self::Written),
+            (Self::Written | Self::Read, Action::Read) => Ok(Self::Read),
+            (Self::Empty, Action::Read) => Err(StateError::ReadBeforeWrite),
+            (Self::Written, Action::Present) => Ok(Self::Presented),
+            (Self::Empty | Self::Read, Action::Present) => Err(StateError::PresentWithoutWrite),
         }
     }
 
-    // Resource kinds and ranges have already been checked while recording.
-    // This rule checks only the predecessor of an access.
-    pub(super) fn successor(self, next: Access) -> Option<Self> {
-        use Access::*;
-        let allowed = match next {
-            Undefined | Acquired => false,
-            TransferWrite => matches!(
-                self.0,
-                Undefined
-                    | TransferWrite
-                    | TransferRead
-                    | UniformRead
-                    | VertexRead
-                    | IndexRead
-                    | ShaderRead
-            ),
-            TransferRead | UniformRead | VertexRead | IndexRead | ShaderRead => {
-                self.0 == TransferWrite || self.0 == next
-            }
-            ColorWrite => matches!(self.0, Undefined | Acquired | ColorWrite | Readback),
-            DepthWrite => matches!(self.0, Undefined | DepthWrite),
-            Readback => matches!(self.0, ColorWrite | Readback),
-            Present => self.0 == ColorWrite,
-        };
-        allowed.then_some(Self(next))
+    pub(super) fn step(
+        self,
+        id: ResourceId,
+        op: usize,
+        action: Action,
+    ) -> Result<(Dependency, Self), StateError> {
+        let next = self.successor(action)?;
+        Ok((
+            Dependency {
+                id,
+                op,
+                from: self,
+                to: next,
+            },
+            next,
+        ))
     }
 }

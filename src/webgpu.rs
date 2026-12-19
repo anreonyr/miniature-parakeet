@@ -1,7 +1,23 @@
 //! Only this module depends on wgpu.
-use super::{Attribute, Binding, Draw, Format, Op, Result, Usage};
-use std::sync::Arc;
-use wgpu::*;
+use crate::{
+    backend::{Backend, BackendError, Display, DisplayError, Fence, Image},
+    command::{Attachment, Draw, Op},
+    device::{
+        Attribute, Binding, BufferDesc, Format, PipelineDesc, Slot, TextureDesc, TextureUsage,
+        Usage,
+    },
+    queue::Retained,
+    resource::{Access, Dependency},
+};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+use wgpu::{util::DeviceExt, *};
 pub(crate) type Surface = wgpu::Surface<'static>;
 pub(crate) use wgpu::{
     BindGroup as Bindings, Buffer, CommandBuffer as Commands, RenderPipeline as Pipeline, Sampler,
@@ -14,34 +30,29 @@ pub struct Context {
     q: Rc<Queue>,
 }
 
-use super::backend::{Backend, Display, Fence, Image};
-use super::{Error as Failure, Slot, TextureUsage};
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use wgpu::util::DeviceExt;
-fn err(e: impl std::fmt::Display) -> Failure {
-    Failure::Backend(e.to_string())
+fn err(e: impl std::fmt::Display) -> BackendError {
+    BackendError::new(e.to_string())
 }
-struct Screen(std::cell::RefCell<Option<Surface>>);
+struct Screen(RefCell<Option<Surface>>);
 struct Acquired(Frame);
 impl Image for Acquired {
-    fn present(self: Box<Self>) -> Result<()> {
+    fn present(self: Box<Self>) -> Result<(), DisplayError> {
         self.0.present();
         Ok(())
     }
 }
 impl Display<Context> for Screen {
-    fn acquire(&self) -> Result<(View, Box<dyn Image>)> {
+    fn acquire(&self) -> Result<(View, Box<dyn Image>), DisplayError> {
         let f = self
             .0
             .borrow()
             .as_ref()
-            .ok_or(Failure::Closed)?
+            .ok_or(DisplayError::Closed)?
             .get_current_texture()
-            .map_err(err)?;
+            .map_err(|e| DisplayError::Failed(e.to_string()))?;
         Ok((view(&f.texture), Box::new(Acquired(f))))
     }
-    fn close(&self) -> Result<()> {
+    fn close(&self) -> Result<(), DisplayError> {
         self.0.borrow_mut().take();
         Ok(())
     }
@@ -52,10 +63,10 @@ struct Work {
     done: Arc<AtomicBool>,
 }
 impl Fence for Work {
-    fn retire(&self, _: super::Retained) {
+    fn retire(&self, _: Retained) {
         self.d.poll(Maintain::Wait);
     }
-    fn wait(&self) -> Result<()> {
+    fn wait(&self) -> Result<(), BackendError> {
         if !self.done.load(Ordering::Acquire) {
             self.d
                 .poll(Maintain::WaitForSubmissionIndex(self.index.clone()));
@@ -63,7 +74,7 @@ impl Fence for Work {
         }
         Ok(())
     }
-    fn poll(&self) -> Result<bool> {
+    fn poll(&self) -> Result<bool, BackendError> {
         self.d.poll(Maintain::Poll);
         Ok(self.done.load(Ordering::Acquire))
     }
@@ -77,7 +88,7 @@ fn format(f: Format) -> TextureFormat {
         Format::Depth32 => TextureFormat::Depth32Float,
     }
 }
-fn connect(i: &Instance, s: Option<&Surface>) -> Result<(Adapter, Rc<Context>)> {
+fn connect(i: &Instance, s: Option<&Surface>) -> Result<(Adapter, Rc<Context>), BackendError> {
     let a = pollster::block_on(i.request_adapter(&RequestAdapterOptions {
         compatible_surface: s,
         ..Default::default()
@@ -100,8 +111,8 @@ fn connect(i: &Instance, s: Option<&Surface>) -> Result<(Adapter, Rc<Context>)> 
     ))
 }
 
-impl super::Device<Context> {
-    pub fn open() -> Result<(Self, super::Queue<Context>)> {
+impl crate::device::Device<Context> {
+    pub fn open() -> Result<(Self, crate::queue::Queue<Context>), BackendError> {
         Ok(Self::pair(connect(&Instance::default(), None)?.1))
     }
     pub fn window<
@@ -114,7 +125,14 @@ impl super::Device<Context> {
         w: Arc<W>,
         width: u32,
         height: u32,
-    ) -> Result<(Self, super::Queue<Context>, super::Surface<Context>)> {
+    ) -> Result<
+        (
+            Self,
+            crate::queue::Queue<Context>,
+            crate::surface::Surface<Context>,
+        ),
+        BackendError,
+    > {
         if width == 0 || height == 0 {
             return Err(err("zero extent"));
         }
@@ -138,9 +156,9 @@ impl super::Device<Context> {
 
         c.checked(|| raw.configure(&c.d, &config))?;
         let (d, q) = Self::pair(c);
-        let s = super::Surface::new(
+        let s = crate::surface::Surface::new(
             d.clone(),
-            Box::new(Screen(std::cell::RefCell::new(Some(raw)))),
+            Box::new(Screen(RefCell::new(Some(raw)))),
             f,
             (width, height),
         );
@@ -152,7 +170,7 @@ pub(crate) fn view(t: &Texture) -> View {
 }
 
 impl Context {
-    fn checked<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
+    fn checked<T>(&self, f: impl FnOnce() -> T) -> Result<T, BackendError> {
         self.d.push_error_scope(ErrorFilter::OutOfMemory);
         self.d.push_error_scope(ErrorFilter::Validation);
         let v = f();
@@ -191,7 +209,7 @@ impl Context {
             entries: &entries,
         })
     }
-    fn buffer(&self, b: super::BufferDesc) -> Buffer {
+    fn buffer(&self, b: BufferDesc) -> Buffer {
         let usage = BufferUsages::COPY_DST
             | match b.usage {
                 Usage::Staging => BufferUsages::COPY_SRC,
@@ -206,7 +224,7 @@ impl Context {
             mapped_at_creation: false,
         })
     }
-    fn texture(&self, t: super::TextureDesc) -> Texture {
+    fn texture(&self, t: TextureDesc) -> Texture {
         let usage = match t.usage {
             TextureUsage::Sampled => TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             TextureUsage::Color => TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
@@ -240,7 +258,7 @@ impl Context {
             ..Default::default()
         })
     }
-    fn pipeline(&self, p: &super::PipelineDesc<Self>) -> Pipeline {
+    fn pipeline(&self, p: &PipelineDesc<Self>) -> Pipeline {
         let mut stride = 0;
         let attrs: Vec<_> = p
             .attributes
@@ -303,7 +321,11 @@ impl Context {
             multiview: None,
         })
     }
-    fn bindings(&self, p: &super::Pipeline<Self>, entries: &[Binding<Self>]) -> Result<Bindings> {
+    fn bindings(
+        &self,
+        p: &crate::device::Pipeline<Self>,
+        entries: &[Binding<Self>],
+    ) -> Result<Bindings, BackendError> {
         let views: Vec<_> = entries
             .iter()
             .map(|e| {
@@ -331,7 +353,7 @@ impl Context {
                     },
                 })
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, BackendError>>()?;
         Ok(self.d.create_bind_group(&BindGroupDescriptor {
             label: None,
             layout: &self.layout(&p.layout),
@@ -384,15 +406,15 @@ impl Context {
                 }
                 // Core validated the transition. wgpu inserts native barriers at the next
                 // matching use; no separate hardware command is exposed by this API.
-                Op::Barrier(_, _) => {}
+                Op::Barrier(_) => {}
                 Op::Render(p) => {
                     let color;
                     let target = match &p.color {
-                        super::Attachment::Color(t) => {
+                        Attachment::Color(t) => {
                             color = view(t.native(self));
                             &color
                         }
-                        super::Attachment::Surface(t) => t.as_ref(),
+                        Attachment::Surface(t) => t.as_ref(),
                     };
                     let depth = p.depth.as_ref().map(|d| view(d.native(self)));
                     let [r, g, b, a] = p.clear;
@@ -437,7 +459,7 @@ impl Context {
         }
         e.finish()
     }
-    fn read(&self, t: &super::Texture<Self>) -> Result<Vec<u8>> {
+    fn read(&self, t: &crate::device::Texture<Self>) -> Result<Vec<u8>, BackendError> {
         if !matches!(t.desc.format, Format::Rgba8 | Format::Rgba8Srgb) {
             return Err(err("expected RGBA8"));
         }
@@ -489,32 +511,36 @@ impl Backend for Context {
     type Sampler = Sampler;
     type Commands = Commands;
     type Target = View;
-    fn buffer(&self, d: super::BufferDesc) -> Result<Buffer> {
+    fn buffer(&self, d: BufferDesc) -> Result<Buffer, BackendError> {
         self.checked(|| self.buffer(d))
     }
-    fn texture(&self, d: super::TextureDesc) -> Result<Texture> {
+    fn texture(&self, d: TextureDesc) -> Result<Texture, BackendError> {
         self.checked(|| self.texture(d))
     }
-    fn shader(&self, s: &str) -> Result<Shader> {
+    fn shader(&self, s: &str) -> Result<Shader, BackendError> {
         self.checked(|| self.shader(s))
     }
-    fn sampler(&self) -> Result<Sampler> {
+    fn sampler(&self) -> Result<Sampler, BackendError> {
         self.checked(|| self.sampler())
     }
-    fn bindings(&self, p: &super::Pipeline<Self>, b: &[Binding<Self>]) -> Result<Bindings> {
+    fn bindings(
+        &self,
+        p: &crate::device::Pipeline<Self>,
+        b: &[Binding<Self>],
+    ) -> Result<Bindings, BackendError> {
         self.checked(|| self.bindings(p, b))?
     }
-    fn pipeline(&self, p: &super::PipelineDesc<Self>) -> Result<Pipeline> {
+    fn pipeline(&self, p: &PipelineDesc<Self>) -> Result<Pipeline, BackendError> {
         self.checked(|| self.pipeline(p))
     }
-    fn encode(&self, ops: &[Op<Self>]) -> Result<Commands> {
+    fn encode(&self, ops: &[Op<Self>]) -> Result<Commands, BackendError> {
         self.checked(|| self.encode(ops))
     }
-    fn submit(&self, c: Commands, plan: &[super::Dependency]) -> Result<Rc<dyn Fence>> {
+    fn submit(&self, c: Commands, plan: &[Dependency]) -> Result<Rc<dyn Fence>, BackendError> {
         // wgpu tracks transitions on actual operations and resolves cross-submit state.
         if plan
             .iter()
-            .any(|d| d.to == super::Access::Present && d.from != super::Access::ColorWrite)
+            .any(|d| d.to == Access::Presented && d.from != Access::Written)
         {
             return Err(err("invalid present transition"));
         }
@@ -529,8 +555,12 @@ impl Backend for Context {
             done,
         }))
     }
-    fn read(&self, t: &super::Texture<Self>, dep: super::Dependency) -> Result<Vec<u8>> {
-        if dep.id != t.id() || dep.to != super::Access::Readback {
+    fn read(
+        &self,
+        t: &crate::device::Texture<Self>,
+        dep: Dependency,
+    ) -> Result<Vec<u8>, BackendError> {
+        if dep.id != t.id() || dep.to != Access::Read {
             return Err(err("invalid readback"));
         }
         self.checked(|| self.read(t))?

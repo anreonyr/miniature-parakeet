@@ -37,11 +37,11 @@ encoder.begin_render(RenderDesc {
 })?;
 encoder.end_render()?;
 let done = queue.submit_frame(encoder.finish()?)?;
-assert_eq!(surface.close(), Err(Error::Busy));
+assert_eq!(surface.close(), Err(SurfaceError::Lease(LeaseError::Busy)));
 done.wait()?;
 assert_eq!(queue.pending(), 0);
 surface.close()?;
-# Ok::<(), gpu::Error>(())
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 ## 0.2 迁移及实现边界

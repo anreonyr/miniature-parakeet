@@ -1,42 +1,54 @@
-//! State of one resource in one recording. It cannot observe other encoders.
-use crate::{Access, Error, Result};
+//! Pure 2-state recording machine for one resource in one encoder.
+use super::state::Action;
+use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Event {
-    Use(Access),
-    Upload(Access),
-    Barrier(Access),
+pub(crate) enum RecordingEvent {
+    Use(Action),
+    Upload,
+    Barrier,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Recording {
-    Ready(Access),
-    Pending(Access),
+    #[default]
+    Ready,
+    Pending,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingError {
+    PreviousUploadNeedsBarrier,
+    MissingBarrierBeforeUse,
+    NoPendingUpload,
+    UnfinishedUpload,
+}
+
+impl fmt::Display for RecordingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for RecordingError {}
 
 impl Recording {
-    pub(super) const START: Self = Self::Ready(Access::Undefined);
-
-    pub(super) fn successor(self, event: Event) -> Result<Self> {
-        use Event::*;
+    pub(super) fn successor(self, event: RecordingEvent) -> Result<(Self, Action), RecordingError> {
+        use RecordingEvent::*;
         match (self, event) {
-            (Self::Ready(_), Use(access)) => Ok(Self::Ready(access)),
-            (Self::Ready(_), Upload(to)) => Ok(Self::Pending(to)),
-            (Self::Pending(expected), Barrier(to)) if expected == to => Ok(Self::Ready(to)),
-            (_, Barrier(_)) => Err(Error::Invalid("no matching transfer")),
-            (Self::Pending(_), Upload(_)) => Err(Error::Invalid("previous transfer needs barrier")),
-            (Self::Pending(_), Use(_)) => Err(Error::Invalid("missing barrier before draw")),
+            (Self::Ready, Use(action)) => Ok((Self::Ready, action)),
+            (Self::Ready, Upload) => Ok((Self::Pending, Action::Write)),
+            (Self::Pending, Barrier) => Ok((Self::Ready, Action::Read)),
+            (Self::Ready, Barrier) => Err(RecordingError::NoPendingUpload),
+            (Self::Pending, Upload) => Err(RecordingError::PreviousUploadNeedsBarrier),
+            (Self::Pending, Use(_)) => Err(RecordingError::MissingBarrierBeforeUse),
         }
     }
 
-    pub(super) fn can_finish(self) -> bool {
-        matches!(self, Self::Ready(_))
-    }
-
-    pub(super) fn access(self) -> Access {
+    pub(super) fn finish(self) -> Result<(), RecordingError> {
         match self {
-            Self::Ready(access) => access,
-            Self::Pending(_) => Access::TransferWrite,
+            Self::Ready => Ok(()),
+            Self::Pending => Err(RecordingError::UnfinishedUpload),
         }
     }
 }

@@ -1,36 +1,60 @@
 //! Deterministic validation backend. It never renders pixels.
-use super::*;
-use std::cell::Cell;
+use crate::{
+    backend::{Backend, BackendError, Display, DisplayError, Fence, Image},
+    command::{Draw, Op, Transfer},
+    device::{Binding, BufferDesc, Device, Format, Pipeline, PipelineDesc, Texture, TextureDesc},
+    queue::{Queue, Retained},
+    resource::{Access, Dependency, ResourceId},
+    surface::Surface,
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+fn require(ok: bool, msg: &'static str) -> Result<(), BackendError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(BackendError::new(msg))
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Validator {
     pub reject: Cell<bool>,
     pub wait_error: Rc<Cell<bool>>,
     pub operations: Cell<usize>,
     pub barriers: Cell<usize>,
-    pub trace: std::cell::RefCell<Vec<Dependency>>,
+    pub trace: RefCell<Vec<Dependency>>,
     pub retired: Rc<Cell<u32>>,
 }
+
 struct Pending {
     ready: Cell<bool>,
     retired: Rc<Cell<u32>>,
     fail: Rc<Cell<bool>>,
 }
+
 impl Fence for Pending {
     fn retire(&self, _: Retained) {
         self.ready.set(true);
         self.retired.set(self.retired.get() + 1);
     }
-    fn wait(&self) -> Result<()> {
+
+    fn wait(&self) -> Result<(), BackendError> {
         if self.fail.get() {
-            return Err(Error::Backend("wait failed".into()));
+            return Err(BackendError::new("wait failed"));
         }
         self.ready.set(true);
         Ok(())
     }
-    fn poll(&self) -> Result<bool> {
+
+    fn poll(&self) -> Result<bool, BackendError> {
         Ok(self.ready.get())
     }
 }
+
 impl Backend for Validator {
     type Buffer = ();
     type Texture = ();
@@ -40,54 +64,54 @@ impl Backend for Validator {
     type Sampler = ();
     type Commands = ();
     type Target = ();
-    fn buffer(&self, _: BufferDesc) -> Result<()> {
+
+    fn buffer(&self, _: BufferDesc) -> Result<(), BackendError> {
         Ok(())
     }
-    fn texture(&self, _: TextureDesc) -> Result<()> {
+
+    fn texture(&self, _: TextureDesc) -> Result<(), BackendError> {
         Ok(())
     }
-    fn sampler(&self) -> Result<()> {
+
+    fn sampler(&self) -> Result<(), BackendError> {
         Ok(())
     }
-    fn shader(&self, _: &str) -> Result<()> {
+
+    fn shader(&self, _: &str) -> Result<(), BackendError> {
         Ok(())
     }
-    fn pipeline(&self, _: &PipelineDesc<Self>) -> Result<()> {
+
+    fn pipeline(&self, _: &PipelineDesc<Self>) -> Result<(), BackendError> {
         Ok(())
     }
-    fn bindings(&self, _: &Pipeline<Self>, _: &[Binding<Self>]) -> Result<()> {
+
+    fn bindings(&self, _: &Pipeline<Self>, _: &[Binding<Self>]) -> Result<(), BackendError> {
         Ok(())
     }
-    fn encode(&self, ops: &[Op<Self>]) -> Result<()> {
-        let mut dependencies: Vec<(ResourceId, Access)> = vec![];
+
+    fn encode(&self, ops: &[Op<Self>]) -> Result<(), BackendError> {
+        let mut pending: Vec<ResourceId> = Vec::new();
         for op in ops {
             match op {
                 Op::Copy(s, o, d) => {
                     require(*o <= s.desc.size, "copy")?;
-                    dependencies.push((
-                        d.id(),
-                        if d.desc.usage == Usage::Vertex {
-                            Access::VertexRead
-                        } else {
-                            Access::IndexRead
-                        },
-                    ))
+                    pending.push(d.id());
                 }
                 Op::Upload(s, o, t, p) => {
                     require(*o <= s.desc.size && *p >= t.desc.width * 4, "upload")?;
-                    dependencies.push((t.id(), Access::ShaderRead))
+                    pending.push(t.id());
                 }
-                Op::Barrier(x, a) => {
-                    let h = match x {
+                Op::Barrier(x) => {
+                    let id = match x {
                         Transfer::Buffer(b) => b.id(),
                         Transfer::Texture(t) => t.id(),
                     };
-                    let i = dependencies
+                    let i = pending
                         .iter()
-                        .position(|(r, x)| *r == h && x == a)
-                        .ok_or(Error::Invalid("unmatched barrier"))?;
-                    dependencies.swap_remove(i);
-                    self.barriers.set(self.barriers.get() + 1)
+                        .position(|r| *r == id)
+                        .ok_or_else(|| BackendError::new("unmatched barrier"))?;
+                    pending.swap_remove(i);
+                    self.barriers.set(self.barriers.get() + 1);
                 }
                 Op::Write(b, o, data) => require(*o + data.len() as u64 <= b.desc.size, "write")?,
                 Op::Render(p) => {
@@ -98,9 +122,7 @@ impl Backend for Validator {
                         match draw {
                             Draw::Pipeline(p) => bound = Some(&p.layout),
                             Draw::Resources(b) => require(bound == Some(&b.layout), "layout")?,
-                            Draw::Vertices(v) => {
-                                require(v.desc.usage == Usage::Vertex, "vertices")?
-                            }
+                            Draw::Vertices(_) => {}
                             Draw::Indices(i) => count = i.desc.size / 2,
                             Draw::Indexed(n) => {
                                 require(bound.is_some() && u64::from(*n) <= count, "draw")?
@@ -110,18 +132,19 @@ impl Backend for Validator {
                 }
             }
         }
-        require(dependencies.is_empty(), "pending transitions")?;
+        require(pending.is_empty(), "pending transitions")?;
         self.operations.set(self.operations.get() + ops.len());
         Ok(())
     }
-    fn submit(&self, _: (), plan: &[Dependency]) -> Result<Rc<dyn Fence>> {
+
+    fn submit(&self, _: (), plan: &[Dependency]) -> Result<Rc<dyn Fence>, BackendError> {
         if self.reject.get() {
-            return Err(Error::Backend("rejected".into()));
+            return Err(BackendError::new("rejected"));
         }
         for d in plan {
             require(
-                !matches!(d.to, Access::Present) || d.from == Access::ColorWrite,
-                "presentation requires color write",
+                d.to != Access::Presented || d.from == Access::Written,
+                "presentation requires written target",
             )?;
         }
         *self.trace.borrow_mut() = plan.to_vec();
@@ -131,10 +154,12 @@ impl Backend for Validator {
             fail: self.wait_error.clone(),
         }))
     }
-    fn read(&self, _: &Texture<Self>, _: Dependency) -> Result<Vec<u8>> {
-        Err(Error::Invalid("validation backend has no pixels"))
+
+    fn read(&self, _: &Texture<Self>, _: Dependency) -> Result<Vec<u8>, BackendError> {
+        Err(BackendError::new("validation backend has no pixels"))
     }
 }
+
 #[derive(Default)]
 pub(crate) struct Window {
     pub returned: Cell<u32>,
@@ -142,32 +167,38 @@ pub(crate) struct Window {
     pub display_busy: Cell<bool>,
     pub fail: Cell<bool>,
 }
+
 struct Ticket(Rc<Window>);
+
 impl Drop for Ticket {
     fn drop(&mut self) {
-        self.0.returned.set(self.0.returned.get() + 1)
+        self.0.returned.set(self.0.returned.get() + 1);
     }
 }
+
 impl Image for Ticket {
-    fn present(self: Box<Self>) -> Result<()> {
+    fn present(self: Box<Self>) -> Result<(), DisplayError> {
         if self.0.fail.get() {
-            return Err(Error::Backend("present failed".into()));
+            return Err(DisplayError::Failed("present failed".into()));
         }
         self.0.presented.set(self.0.presented.get() + 1);
         Ok(())
     }
 }
+
 impl Display<Validator> for Rc<Window> {
-    fn acquire(&self) -> Result<((), Box<dyn Image>)> {
+    fn acquire(&self) -> Result<((), Box<dyn Image>), DisplayError> {
         Ok(((), Box::new(Ticket(self.clone()))))
     }
-    fn close(&self) -> Result<()> {
+
+    fn close(&self) -> Result<(), DisplayError> {
         if self.display_busy.get() {
-            return Err(Error::Busy);
+            return Err(DisplayError::Busy);
         }
         Ok(())
     }
 }
+
 impl Device<Validator> {
     /// No driver needed. Work completes deterministically on wait.
     pub fn validation() -> (Self, Queue<Validator>, Surface<Validator>) {

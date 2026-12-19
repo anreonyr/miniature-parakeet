@@ -41,11 +41,27 @@ fn checker() -> Vec<u8> {
         .collect()
 }
 
+enum SlotState {
+    Idle,
+    InFlight(Completion),
+}
 struct FrameSlot<B: gpu::backend::Backend> {
     uniform: Buffer<B>,
     depth: Texture<B>,
     bindings: Bindings<B>,
-    completion: Option<Completion>,
+    state: SlotState,
+}
+impl<B: gpu::backend::Backend> FrameSlot<B> {
+    fn wait_ready(&mut self) -> Result<(), TimelineError> {
+        if let SlotState::InFlight(done) = &self.state {
+            done.wait()?;
+            self.state = SlotState::Idle;
+        }
+        Ok(())
+    }
+    fn mark_in_flight(&mut self, done: Completion) {
+        self.state = SlotState::InFlight(done);
+    }
 }
 struct Cube<B: gpu::backend::Backend> {
     vertices: Buffer<B>,
@@ -61,7 +77,7 @@ impl<B: gpu::backend::Backend> Cube<B> {
         width: u32,
         height: u32,
         format: Format,
-    ) -> Result<Self> {
+    ) -> AppResult<Self> {
         let (v, i) = geometry();
         let pixels = checker();
         let vb: &[u8] = bytemuck::cast_slice(&v);
@@ -87,9 +103,9 @@ impl<B: gpu::backend::Backend> Cube<B> {
         upload.copy_buffer(&staging, 0, &vertices)?;
         upload.copy_buffer(&staging, index_offset, &indices)?;
         upload.copy_to_texture(&staging, pixel_offset, &texture, 256)?;
-        upload.barrier(&vertices, Access::TransferWrite, Access::VertexRead)?;
-        upload.barrier(&indices, Access::TransferWrite, Access::IndexRead)?;
-        upload.transition(&texture, Access::TransferWrite, Access::ShaderRead)?;
+        upload.barrier(&vertices)?;
+        upload.barrier(&indices)?;
+        upload.transition(&texture)?;
         let commands = upload.finish()?;
         drop(staging);
         q.submit(commands)?.wait()?;
@@ -104,7 +120,7 @@ impl<B: gpu::backend::Backend> Cube<B> {
             layout: &[Slot::Uniform(64), Slot::Texture, Slot::Sampler],
         })?;
         let sampler = d.create_sampler()?;
-        let make_slot = || -> Result<FrameSlot<B>> {
+        let make_slot = || -> AppResult<FrameSlot<B>> {
             let uniform = buffer(Usage::Uniform, 64)?;
             let depth = d.create_texture(TextureDesc {
                 width,
@@ -124,7 +140,7 @@ impl<B: gpu::backend::Backend> Cube<B> {
                 uniform,
                 depth,
                 bindings,
-                completion: None,
+                state: SlotState::Idle,
             })
         };
         let slots = [make_slot()?, make_slot()?];
@@ -145,11 +161,9 @@ impl<B: gpu::backend::Backend> Cube<B> {
         slot: usize,
         color: Target<'_, B>,
         time: f32,
-    ) -> Result<CommandBuffer<B>> {
+    ) -> AppResult<CommandBuffer<B>> {
         let slot = &mut self.slots[slot];
-        if let Some(last) = slot.completion.take() {
-            last.wait()?
-        }
+        slot.wait_ready()?;
         let m = self.projection
             * Mat4::from_rotation_x(-0.42)
             * Mat4::from_rotation_y(time * 0.85 + 0.55);
@@ -166,7 +180,7 @@ impl<B: gpu::backend::Backend> Cube<B> {
         cmd.bind_index_buffer(&self.indices)?;
         cmd.draw_indexed(36)?;
         cmd.end_render()?;
-        cmd.finish()
+        Ok(cmd.finish()?)
     }
 }
 fn main() -> AppResult<()> {
@@ -193,7 +207,7 @@ fn main() -> AppResult<()> {
             event: WindowEvent::RedrawRequested,
             ..
         } => {
-            let mut draw = || -> Result<()> {
+            let mut draw = || -> AppResult<()> {
                 let frame = surface.acquire()?;
                 let cmd = cube.record(
                     &d,
@@ -202,7 +216,7 @@ fn main() -> AppResult<()> {
                     Target::Frame(frame),
                     start.elapsed().as_secs_f32(),
                 )?;
-                cube.slots[slot].completion = Some(q.submit_frame(cmd)?);
+                cube.slots[slot].mark_in_flight(q.submit_frame(cmd)?);
                 slot ^= 1;
                 Ok(())
             };
@@ -212,7 +226,11 @@ fn main() -> AppResult<()> {
             }
         }
         Event::LoopExiting => {
-            if let Err(e) = q.drain().and_then(|_| surface.close()) {
+            if let Err(e) = q
+                .drain()
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+                .and_then(|_| surface.close().map_err(Into::into))
+            {
                 eprintln!("{e}")
             }
         }
@@ -231,7 +249,7 @@ mod tests {
     }
     #[test]
     #[ignore = "graphics adapter required"]
-    fn three_frames() -> Result<()> {
+    fn three_frames() -> AppResult<()> {
         let (d, mut q) = Device::open()?;
         let format = Format::Rgba8Srgb;
         let mut cube = Cube::new(&d, &mut q, 65, 64, format)?;
@@ -244,14 +262,14 @@ mod tests {
                 format,
             })?;
             let cmd = cube.record(&d, &mut q, i % 2, Target::Texture(&t), i as f32 * 0.4)?;
-            cube.slots[i % 2].completion = Some(q.submit(cmd)?);
+            cube.slots[i % 2].mark_in_flight(q.submit(cmd)?);
             targets.push(t);
         }
         drop(cube);
         let frames = targets
             .iter()
             .map(|t| q.read_rgba(t))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         for f in &frames {
             assert_eq!(f.len(), 65 * 64 * 4);
             assert_ne!(&f[..4], &f[8448..8452]);
