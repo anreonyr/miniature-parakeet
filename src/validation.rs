@@ -1,11 +1,15 @@
 //! Deterministic validation backend. It never renders pixels.
 use crate::{
     backend::{Backend, BackendError, Display, DisplayError, Fence, Image},
-    command::{Draw, Op, Transfer},
-    device::{Binding, BufferDesc, Device, Format, Pipeline, PipelineDesc, Texture, TextureDesc},
-    queue::{Queue, Retained},
-    resource::{Access, Dependency, ResourceId},
-    surface::Surface,
+    headless::{
+        command::{Draw, Op, Transfer},
+        device::{
+            Binding, BufferDesc, Device, Format, Pipeline, PipelineDesc, Texture, TextureDesc,
+        },
+        queue::{Queue, Retained},
+        resource::{Access, Dependency, ResourceId},
+    },
+    presentation::Presenter,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -201,9 +205,9 @@ impl Display<Validator> for Rc<Window> {
 
 impl Device<Validator> {
     /// No driver needed. Work completes deterministically on wait.
-    pub fn validation() -> (Self, Queue<Validator>, Surface<Validator>) {
+    pub fn validation() -> (Self, Queue<Validator>, Presenter<Validator>) {
         let (d, q) = Self::pair(Rc::new(Validator::default()));
-        let s = Surface::new(
+        let s = Presenter::new(
             d.clone(),
             Box::new(Rc::new(Window::default())),
             Format::Rgba8,

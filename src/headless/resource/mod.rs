@@ -9,7 +9,7 @@ pub(crate) use recording::RecordingEvent;
 pub(crate) use state::Action;
 pub use state::{Access, Dependency, StateError};
 use std::{cell::Cell, rc::Rc};
-pub(crate) use usage::Resources;
+pub(crate) use usage::{Prepared, Resources};
 
 pub(crate) trait Keep {}
 impl<T: 'static> Keep for T {}
@@ -48,6 +48,7 @@ impl Resource {
         Rc::ptr_eq(&self.record.device, token)
     }
 
+    #[cfg(test)]
     pub(crate) fn initialized(&self) -> bool {
         self.record.access.get().initialized()
     }

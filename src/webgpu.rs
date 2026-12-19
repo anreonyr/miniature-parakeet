@@ -1,13 +1,16 @@
 //! Only this module depends on wgpu.
 use crate::{
     backend::{Backend, BackendError, Display, DisplayError, Fence, Image},
-    command::{Attachment, Draw, Op},
-    device::{
-        Attribute, Binding, BufferDesc, Format, PipelineDesc, Slot, TextureDesc, TextureUsage,
-        Usage,
+    headless::{
+        command::{Attachment, Draw, Op},
+        device::{
+            Attribute, Binding, BufferDesc, Device as CoreDevice, Format, Pipeline as CorePipeline,
+            PipelineDesc, Slot, Texture as CoreTexture, TextureDesc, TextureUsage, Usage,
+        },
+        queue::{Queue as CoreQueue, Retained},
+        resource::{Access, Dependency},
     },
-    queue::Retained,
-    resource::{Access, Dependency},
+    presentation::Presenter,
 };
 use std::{
     cell::RefCell,
@@ -18,69 +21,26 @@ use std::{
     },
 };
 use wgpu::{util::DeviceExt, *};
+
 pub(crate) type Surface = wgpu::Surface<'static>;
 pub(crate) use wgpu::{
     BindGroup as Bindings, Buffer, CommandBuffer as Commands, RenderPipeline as Pipeline, Sampler,
     ShaderModule as Shader, SubmissionIndex as Index, SurfaceTexture as Frame, Texture,
     TextureView as View,
 };
+
 #[derive(Clone)]
 pub struct Context {
-    d: Rc<Device>,
-    q: Rc<Queue>,
+    device: Rc<Device>,
+    queue: Rc<Queue>,
 }
 
-fn err(e: impl std::fmt::Display) -> BackendError {
-    BackendError::new(e.to_string())
+fn backend_error(err: impl std::fmt::Display) -> BackendError {
+    BackendError::new(err.to_string())
 }
-struct Screen(RefCell<Option<Surface>>);
-struct Acquired(Frame);
-impl Image for Acquired {
-    fn present(self: Box<Self>) -> Result<(), DisplayError> {
-        self.0.present();
-        Ok(())
-    }
-}
-impl Display<Context> for Screen {
-    fn acquire(&self) -> Result<(View, Box<dyn Image>), DisplayError> {
-        let f = self
-            .0
-            .borrow()
-            .as_ref()
-            .ok_or(DisplayError::Closed)?
-            .get_current_texture()
-            .map_err(|e| DisplayError::Failed(e.to_string()))?;
-        Ok((view(&f.texture), Box::new(Acquired(f))))
-    }
-    fn close(&self) -> Result<(), DisplayError> {
-        self.0.borrow_mut().take();
-        Ok(())
-    }
-}
-struct Work {
-    d: Rc<Device>,
-    index: Index,
-    done: Arc<AtomicBool>,
-}
-impl Fence for Work {
-    fn retire(&self, _: Retained) {
-        self.d.poll(Maintain::Wait);
-    }
-    fn wait(&self) -> Result<(), BackendError> {
-        if !self.done.load(Ordering::Acquire) {
-            self.d
-                .poll(Maintain::WaitForSubmissionIndex(self.index.clone()));
-            self.done.store(true, Ordering::Release)
-        }
-        Ok(())
-    }
-    fn poll(&self) -> Result<bool, BackendError> {
-        self.d.poll(Maintain::Poll);
-        Ok(self.done.load(Ordering::Acquire))
-    }
-}
-fn format(f: Format) -> TextureFormat {
-    match f {
+
+fn map_format(format: Format) -> TextureFormat {
+    match format {
         Format::Rgba8 => TextureFormat::Rgba8Unorm,
         Format::Rgba8Srgb => TextureFormat::Rgba8UnormSrgb,
         Format::Bgra8 => TextureFormat::Bgra8Unorm,
@@ -88,33 +48,106 @@ fn format(f: Format) -> TextureFormat {
         Format::Depth32 => TextureFormat::Depth32Float,
     }
 }
-fn connect(i: &Instance, s: Option<&Surface>) -> Result<(Adapter, Rc<Context>), BackendError> {
-    let a = pollster::block_on(i.request_adapter(&RequestAdapterOptions {
-        compatible_surface: s,
+
+pub(crate) fn view(texture: &Texture) -> View {
+    texture.create_view(&Default::default())
+}
+
+// --- Display adapter ---
+
+struct Screen(RefCell<Option<Surface>>);
+
+struct Acquired(Frame);
+
+impl Image for Acquired {
+    fn present(self: Box<Self>) -> Result<(), DisplayError> {
+        self.0.present();
+        Ok(())
+    }
+}
+
+impl Display<Context> for Screen {
+    fn acquire(&self) -> Result<(View, Box<dyn Image>), DisplayError> {
+        let frame = self
+            .0
+            .borrow()
+            .as_ref()
+            .ok_or(DisplayError::Closed)?
+            .get_current_texture()
+            .map_err(|err| DisplayError::Failed(err.to_string()))?;
+        Ok((view(&frame.texture), Box::new(Acquired(frame))))
+    }
+
+    fn close(&self) -> Result<(), DisplayError> {
+        self.0.borrow_mut().take();
+        Ok(())
+    }
+}
+
+// --- Submission fence ---
+
+struct Work {
+    device: Rc<Device>,
+    index: Index,
+    done: Arc<AtomicBool>,
+}
+
+impl Fence for Work {
+    fn retire(&self, _: Retained) {
+        self.device.poll(Maintain::Wait);
+    }
+
+    fn wait(&self) -> Result<(), BackendError> {
+        if !self.done.load(Ordering::Acquire) {
+            self.device
+                .poll(Maintain::WaitForSubmissionIndex(self.index.clone()));
+            self.done.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn poll(&self) -> Result<bool, BackendError> {
+        self.device.poll(Maintain::Poll);
+        Ok(self.done.load(Ordering::Acquire))
+    }
+}
+
+// --- Adapter & device setup ---
+
+fn connect(
+    instance: &Instance,
+    surface: Option<&Surface>,
+) -> Result<(Adapter, Rc<Context>), BackendError> {
+    let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+        compatible_surface: surface,
         ..Default::default()
     }))
-    .ok_or_else(|| err("no graphics adapter"))?;
-    let (d, q) = pollster::block_on(a.request_device(
+    .ok_or_else(|| backend_error("no graphics adapter"))?;
+
+    let (device, queue) = pollster::block_on(adapter.request_device(
         &DeviceDescriptor {
             required_limits: Limits::downlevel_defaults(),
             ..Default::default()
         },
         None,
     ))
-    .map_err(err)?;
+    .map_err(backend_error)?;
+
     Ok((
-        a,
+        adapter,
         Rc::new(Context {
-            d: Rc::new(d),
-            q: Rc::new(q),
+            device: Rc::new(device),
+            queue: Rc::new(queue),
         }),
     ))
 }
 
-impl crate::device::Device<Context> {
-    pub fn open() -> Result<(Self, crate::queue::Queue<Context>), BackendError> {
-        Ok(Self::pair(connect(&Instance::default(), None)?.1))
+impl CoreDevice<Context> {
+    pub fn open() -> Result<(Self, CoreQueue<Context>), BackendError> {
+        let (_, context) = connect(&Instance::default(), None)?;
+        Ok(Self::pair(context))
     }
+
     pub fn window<
         W: raw_window_handle::HasWindowHandle
             + raw_window_handle::HasDisplayHandle
@@ -122,78 +155,73 @@ impl crate::device::Device<Context> {
             + Sync
             + 'static,
     >(
-        w: Arc<W>,
+        window: Arc<W>,
         width: u32,
         height: u32,
-    ) -> Result<
-        (
-            Self,
-            crate::queue::Queue<Context>,
-            crate::surface::Surface<Context>,
-        ),
-        BackendError,
-    > {
+    ) -> Result<(Self, CoreQueue<Context>, Presenter<Context>), BackendError> {
         if width == 0 || height == 0 {
-            return Err(err("zero extent"));
+            return Err(backend_error("zero extent"));
         }
-        let i = Instance::default();
-        let raw = i.create_surface(w).map_err(err)?;
-        let (a, c) = connect(&i, Some(&raw))?;
-        let mut config = raw
-            .get_default_config(&a, width, height)
-            .ok_or_else(|| err("unsupported surface"))?;
-        let caps = raw.get_capabilities(&a);
-        let f = [
+
+        let instance = Instance::default();
+        let raw_surface = instance.create_surface(window).map_err(backend_error)?;
+        let (adapter, context) = connect(&instance, Some(&raw_surface))?;
+        let mut config = raw_surface
+            .get_default_config(&adapter, width, height)
+            .ok_or_else(|| backend_error("unsupported surface"))?;
+
+        let caps = raw_surface.get_capabilities(&adapter);
+        let format = [
             Format::Bgra8Srgb,
             Format::Rgba8Srgb,
             Format::Bgra8,
             Format::Rgba8,
         ]
         .into_iter()
-        .find(|f| caps.formats.contains(&format(*f)))
-        .ok_or_else(|| err("unsupported format"))?;
-        config.format = format(f);
+        .find(|candidate| caps.formats.contains(&map_format(*candidate)))
+        .ok_or_else(|| backend_error("unsupported format"))?;
+        config.format = map_format(format);
 
-        c.checked(|| raw.configure(&c.d, &config))?;
-        let (d, q) = Self::pair(c);
-        let s = crate::surface::Surface::new(
-            d.clone(),
-            Box::new(Screen(RefCell::new(Some(raw)))),
-            f,
+        context.checked(|| raw_surface.configure(&context.device, &config))?;
+        let (device, queue) = Self::pair(context);
+        let presenter = Presenter::new(
+            device.clone(),
+            Box::new(Screen(RefCell::new(Some(raw_surface)))),
+            format,
             (width, height),
         );
-        Ok((d, q, s))
+        Ok((device, queue, presenter))
     }
-}
-pub(crate) fn view(t: &Texture) -> View {
-    t.create_view(&Default::default())
 }
 
+// --- Native resource & command builders ---
+
 impl Context {
-    fn checked<T>(&self, f: impl FnOnce() -> T) -> Result<T, BackendError> {
-        self.d.push_error_scope(ErrorFilter::OutOfMemory);
-        self.d.push_error_scope(ErrorFilter::Validation);
-        let v = f();
-        let a = pollster::block_on(self.d.pop_error_scope());
-        let b = pollster::block_on(self.d.pop_error_scope());
-        match a.or(b) {
-            Some(e) => Err(err(e)),
-            None => Ok(v),
+    fn checked<T>(&self, action: impl FnOnce() -> T) -> Result<T, BackendError> {
+        self.device.push_error_scope(ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(ErrorFilter::Validation);
+        let value = action();
+        let validation_err = pollster::block_on(self.device.pop_error_scope());
+        let oom_err = pollster::block_on(self.device.pop_error_scope());
+        match validation_err.or(oom_err) {
+            Some(err) => Err(backend_error(err)),
+            None => Ok(value),
         }
     }
-    fn layout(&self, slots: &[Slot]) -> BindGroupLayout {
+
+    fn bind_group_layout(&self, slots: &[Slot]) -> BindGroupLayout {
         let entries: Vec<_> = slots
             .iter()
             .enumerate()
-            .map(|(i, s)| BindGroupLayoutEntry {
-                binding: i as u32,
+            .map(|(index, slot)| BindGroupLayoutEntry {
+                binding: index as u32,
                 visibility: ShaderStages::VERTEX_FRAGMENT,
                 count: None,
-                ty: match s {
-                    Slot::Uniform(n) => BindingType::Buffer {
+                ty: match slot {
+                    Slot::Uniform(min_size) => BindingType::Buffer {
                         ty: BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: BufferSize::new(*n),
+                        min_binding_size: BufferSize::new(*min_size),
                     },
                     Slot::Texture => BindingType::Texture {
                         sample_type: TextureSampleType::Float { filterable: true },
@@ -204,68 +232,77 @@ impl Context {
                 },
             })
             .collect();
-        self.d.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: None,
-            entries: &entries,
-        })
+
+        self.device
+            .create_bind_group_layout(&BindGroupLayoutDescriptor {
+                label: None,
+                entries: &entries,
+            })
     }
-    fn buffer(&self, b: BufferDesc) -> Buffer {
+
+    fn create_buffer(&self, desc: BufferDesc) -> Buffer {
         let usage = BufferUsages::COPY_DST
-            | match b.usage {
+            | match desc.usage {
                 Usage::Staging => BufferUsages::COPY_SRC,
                 Usage::Uniform => BufferUsages::UNIFORM,
                 Usage::Vertex => BufferUsages::VERTEX,
                 Usage::Index => BufferUsages::INDEX,
             };
-        self.d.create_buffer(&BufferDescriptor {
+
+        self.device.create_buffer(&BufferDescriptor {
             label: None,
-            size: b.size,
+            size: desc.size,
             usage,
             mapped_at_creation: false,
         })
     }
-    fn texture(&self, t: TextureDesc) -> Texture {
-        let usage = match t.usage {
+
+    fn create_texture(&self, desc: TextureDesc) -> Texture {
+        let usage = match desc.usage {
             TextureUsage::Sampled => TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             TextureUsage::Color => TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
             TextureUsage::Depth => TextureUsages::RENDER_ATTACHMENT,
         };
-        self.d.create_texture(&TextureDescriptor {
+
+        self.device.create_texture(&TextureDescriptor {
             label: None,
             size: Extent3d {
-                width: t.width,
-                height: t.height,
+                width: desc.width,
+                height: desc.height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
-            format: format(t.format),
+            format: map_format(desc.format),
             usage,
             view_formats: &[],
         })
     }
-    fn shader(&self, s: &str) -> Shader {
-        self.d.create_shader_module(ShaderModuleDescriptor {
+
+    fn create_shader(&self, source: &str) -> Shader {
+        self.device.create_shader_module(ShaderModuleDescriptor {
             label: None,
-            source: ShaderSource::Wgsl(s.into()),
+            source: ShaderSource::Wgsl(source.into()),
         })
     }
-    fn sampler(&self) -> Sampler {
-        self.d.create_sampler(&SamplerDescriptor {
+
+    fn create_sampler(&self) -> Sampler {
+        self.device.create_sampler(&SamplerDescriptor {
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
             ..Default::default()
         })
     }
-    fn pipeline(&self, p: &PipelineDesc<Self>) -> Pipeline {
+
+    fn create_pipeline(&self, desc: &PipelineDesc<Self>) -> Pipeline {
         let mut stride = 0;
-        let attrs: Vec<_> = p
+        let attributes: Vec<_> = desc
             .attributes
             .iter()
             .enumerate()
-            .map(|(i, a)| {
-                let format = match a {
+            .map(|(index, attr)| {
+                let format = match attr {
                     Attribute::Float => VertexFormat::Float32,
                     Attribute::Float2 => VertexFormat::Float32x2,
                     Attribute::Float3 => VertexFormat::Float32x3,
@@ -276,125 +313,141 @@ impl Context {
                 VertexAttribute {
                     format,
                     offset,
-                    shader_location: i as u32,
+                    shader_location: index as u32,
                 }
             })
             .collect();
 
-        let group = self.layout(p.layout);
-        let groups = if p.layout.is_empty() {
+        let group_layout = self.bind_group_layout(desc.layout);
+        let group_layouts = if desc.layout.is_empty() {
             vec![]
         } else {
-            vec![&group]
+            vec![&group_layout]
         };
-        let layout = self.d.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &groups,
-            push_constant_ranges: &[],
-        });
-        self.d.create_render_pipeline(&RenderPipelineDescriptor {
-            label: None,
-            layout: Some(&layout),
-            vertex: VertexState {
-                module: p.vertex.native(self),
-                entry_point: "vertex",
-                buffers: &[VertexBufferLayout {
-                    array_stride: stride,
-                    step_mode: VertexStepMode::Vertex,
-                    attributes: &attrs,
-                }],
-            },
-            primitive: Default::default(),
-            depth_stencil: p.depth_test.then_some(DepthStencilState {
-                format: TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: CompareFunction::Less,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(FragmentState {
-                module: p.fragment.native(self),
-                entry_point: "fragment",
-                targets: &[Some(format(p.color).into())],
-            }),
-            multiview: None,
-        })
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &group_layouts,
+                push_constant_ranges: &[],
+            });
+
+        self.device
+            .create_render_pipeline(&RenderPipelineDescriptor {
+                label: None,
+                layout: Some(&pipeline_layout),
+                vertex: VertexState {
+                    module: desc.vertex.native(self),
+                    entry_point: "vertex",
+                    buffers: &[VertexBufferLayout {
+                        array_stride: stride,
+                        step_mode: VertexStepMode::Vertex,
+                        attributes: &attributes,
+                    }],
+                },
+                primitive: Default::default(),
+                depth_stencil: desc.depth_test.then_some(DepthStencilState {
+                    format: TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: CompareFunction::Less,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(FragmentState {
+                    module: desc.fragment.native(self),
+                    entry_point: "fragment",
+                    targets: &[Some(map_format(desc.color).into())],
+                }),
+                multiview: None,
+            })
     }
-    fn bindings(
+
+    fn create_bindings(
         &self,
-        p: &crate::device::Pipeline<Self>,
-        entries: &[Binding<Self>],
+        pipeline: &CorePipeline<Self>,
+        bindings: &[Binding<Self>],
     ) -> Result<Bindings, BackendError> {
-        let views: Vec<_> = entries
+        let views: Vec<_> = bindings
             .iter()
-            .map(|e| {
-                if let Binding::Texture(t) = e {
-                    Some(view(t.native(self)))
+            .map(|binding| {
+                if let Binding::Texture(texture) = binding {
+                    Some(view(texture.native(self)))
                 } else {
                     None
                 }
             })
             .collect();
-        let entries: Vec<_> = entries
+
+        let entries: Vec<_> = bindings
             .iter()
             .enumerate()
-            .map(|(i, e)| {
+            .map(|(index, binding)| {
                 Ok(BindGroupEntry {
-                    binding: i as u32,
-                    resource: match e {
-                        Binding::Uniform(b) => b.native(self).as_entire_binding(),
+                    binding: index as u32,
+                    resource: match binding {
+                        Binding::Uniform(buffer) => buffer.native(self).as_entire_binding(),
                         Binding::Texture(_) => BindingResource::TextureView(
-                            views[i]
+                            views[index]
                                 .as_ref()
-                                .ok_or_else(|| err("missing binding view"))?,
+                                .ok_or_else(|| backend_error("missing binding view"))?,
                         ),
-                        Binding::Sampler(s) => BindingResource::Sampler(s.native(self)),
+                        Binding::Sampler(sampler) => BindingResource::Sampler(sampler.native(self)),
                     },
                 })
             })
             .collect::<Result<Vec<_>, BackendError>>()?;
-        Ok(self.d.create_bind_group(&BindGroupDescriptor {
+
+        Ok(self.device.create_bind_group(&BindGroupDescriptor {
             label: None,
-            layout: &self.layout(&p.layout),
+            layout: &self.bind_group_layout(&pipeline.layout),
             entries: &entries,
         }))
     }
-    fn encode(&self, ops: &[Op<Self>]) -> Commands {
-        let mut e = self.d.create_command_encoder(&Default::default());
+
+    fn encode_ops(&self, ops: &[Op<Self>]) -> Commands {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+
         for op in ops {
             match op {
-                Op::Write(b, o, data) => {
-                    let tmp = self.d.create_buffer_init(&util::BufferInitDescriptor {
+                Op::Write(buffer, offset, data) => {
+                    let staging = self.device.create_buffer_init(&util::BufferInitDescriptor {
                         label: None,
                         contents: data,
                         usage: BufferUsages::COPY_SRC,
                     });
-                    e.copy_buffer_to_buffer(&tmp, 0, b.native(self), *o, data.len() as u64);
+                    encoder.copy_buffer_to_buffer(
+                        &staging,
+                        0,
+                        buffer.native(self),
+                        *offset,
+                        data.len() as u64,
+                    );
                 }
-                Op::Copy(src, o, dst) => e.copy_buffer_to_buffer(
+                Op::Copy(src, offset, dst) => encoder.copy_buffer_to_buffer(
                     src.native(self),
-                    *o,
+                    *offset,
                     dst.native(self),
                     0,
                     dst.desc.size,
                 ),
-                Op::Upload(src, o, dst, pitch) => {
+                Op::Upload(src, offset, dst, pitch) => {
                     let tex = dst.native(self);
                     let aligned = *pitch % COPY_BYTES_PER_ROW_ALIGNMENT == 0;
                     let rows = if aligned { 1 } else { dst.desc.height };
-                    for y in 0..rows {
+
+                    for row in 0..rows {
                         let mut copy = tex.as_image_copy();
-                        copy.origin.y = y;
+                        copy.origin.y = row;
                         let mut extent = tex.size();
                         if !aligned {
-                            extent.height = 1
+                            extent.height = 1;
                         }
-                        e.copy_buffer_to_texture(
+                        encoder.copy_buffer_to_texture(
                             ImageCopyBuffer {
                                 buffer: src.native(self),
                                 layout: ImageDataLayout {
-                                    offset: *o + u64::from(y) * u64::from(*pitch),
+                                    offset: *offset + u64::from(row) * u64::from(*pitch),
                                     bytes_per_row: aligned.then_some(*pitch),
                                     rows_per_image: None,
                                 },
@@ -407,28 +460,32 @@ impl Context {
                 // Core validated the transition. wgpu inserts native barriers at the next
                 // matching use; no separate hardware command is exposed by this API.
                 Op::Barrier(_) => {}
-                Op::Render(p) => {
-                    let color;
-                    let target = match &p.color {
-                        Attachment::Color(t) => {
-                            color = view(t.native(self));
-                            &color
+                Op::Render(pass_desc) => {
+                    let owned_color;
+                    let color_view = match &pass_desc.color {
+                        Attachment::Color(texture) => {
+                            owned_color = view(texture.native(self));
+                            &owned_color
                         }
-                        Attachment::Surface(t) => t.as_ref(),
+                        Attachment::Surface(surface_view) => surface_view.as_ref(),
                     };
-                    let depth = p.depth.as_ref().map(|d| view(d.native(self)));
-                    let [r, g, b, a] = p.clear;
-                    let mut pass = e.begin_render_pass(&RenderPassDescriptor {
+                    let depth_view = pass_desc
+                        .depth
+                        .as_ref()
+                        .map(|depth| view(depth.native(self)));
+                    let [r, g, b, a] = pass_desc.clear;
+
+                    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                         label: None,
                         color_attachments: &[Some(RenderPassColorAttachment {
-                            view: target,
+                            view: color_view,
                             resolve_target: None,
                             ops: Operations {
                                 load: LoadOp::Clear(Color { r, g, b, a }),
                                 store: StoreOp::Store,
                             },
                         })],
-                        depth_stencil_attachment: depth.as_ref().map(|view| {
+                        depth_stencil_attachment: depth_view.as_ref().map(|view| {
                             RenderPassDepthStencilAttachment {
                                 view,
                                 depth_ops: Some(Operations {
@@ -441,66 +498,78 @@ impl Context {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    for d in &p.draws {
-                        match d {
-                            Draw::Pipeline(p) => pass.set_pipeline(p.native(self)),
-                            Draw::Resources(b) => pass.set_bind_group(0, b.native(self), &[]),
-                            Draw::Vertices(v) => {
-                                pass.set_vertex_buffer(0, v.native(self).slice(..))
+
+                    for draw in &pass_desc.draws {
+                        match draw {
+                            Draw::Pipeline(pipeline) => pass.set_pipeline(pipeline.native(self)),
+                            Draw::Resources(bindings) => {
+                                pass.set_bind_group(0, bindings.native(self), &[])
                             }
-                            Draw::Indices(i) => {
-                                pass.set_index_buffer(i.native(self).slice(..), IndexFormat::Uint16)
+                            Draw::Vertices(vertices) => {
+                                pass.set_vertex_buffer(0, vertices.native(self).slice(..))
                             }
-                            Draw::Indexed(n) => pass.draw_indexed(0..*n, 0, 0..1),
+                            Draw::Indices(indices) => pass.set_index_buffer(
+                                indices.native(self).slice(..),
+                                IndexFormat::Uint16,
+                            ),
+                            Draw::Indexed(count) => pass.draw_indexed(0..*count, 0, 0..1),
                         }
                     }
                 }
             }
         }
-        e.finish()
+
+        encoder.finish()
     }
-    fn read(&self, t: &crate::device::Texture<Self>) -> Result<Vec<u8>, BackendError> {
-        if !matches!(t.desc.format, Format::Rgba8 | Format::Rgba8Srgb) {
-            return Err(err("expected RGBA8"));
+
+    fn read_pixels(&self, texture: &CoreTexture<Self>) -> Result<Vec<u8>, BackendError> {
+        if !matches!(texture.desc.format, Format::Rgba8 | Format::Rgba8Srgb) {
+            return Err(backend_error("expected RGBA8"));
         }
-        let row = t.desc.width * 4;
-        let pitch = row.div_ceil(256) * 256;
-        let buf = self.d.create_buffer(&BufferDescriptor {
+
+        let row_bytes = texture.desc.width * 4;
+        let pitch = row_bytes.div_ceil(256) * 256;
+        let readback = self.device.create_buffer(&BufferDescriptor {
             label: None,
-            size: pitch as u64 * t.desc.height as u64,
+            size: pitch as u64 * texture.desc.height as u64,
             usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut e = self.d.create_command_encoder(&Default::default());
-        e.copy_texture_to_buffer(
-            t.native(self).as_image_copy(),
+
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.native(self).as_image_copy(),
             ImageCopyBuffer {
-                buffer: &buf,
+                buffer: &readback,
                 layout: ImageDataLayout {
                     offset: 0,
                     bytes_per_row: Some(pitch),
                     rows_per_image: None,
                 },
             },
-            t.native(self).size(),
+            texture.native(self).size(),
         );
-        self.q.submit([e.finish()]);
-        let slice = buf.slice(..);
+        self.queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(MapMode::Read, move |r| {
-            let _ = tx.send(r);
+        slice.map_async(MapMode::Read, move |result| {
+            let _ = tx.send(result);
         });
-        self.d.poll(Maintain::Wait);
-        rx.recv().map_err(err)?.map_err(err)?;
+        self.device.poll(Maintain::Wait);
+        rx.recv().map_err(backend_error)?.map_err(backend_error)?;
+
         let pixels = slice
             .get_mapped_range()
             .chunks_exact(pitch as usize)
-            .flat_map(|x| x[..row as usize].iter().copied())
+            .flat_map(|row| row[..row_bytes as usize].iter().copied())
             .collect();
-        buf.unmap();
+        readback.unmap();
         Ok(pixels)
     }
 }
+
+// --- Backend trait implementation ---
 
 impl Backend for Context {
     type Buffer = Buffer;
@@ -511,58 +580,69 @@ impl Backend for Context {
     type Sampler = Sampler;
     type Commands = Commands;
     type Target = View;
-    fn buffer(&self, d: BufferDesc) -> Result<Buffer, BackendError> {
-        self.checked(|| self.buffer(d))
+
+    fn buffer(&self, desc: BufferDesc) -> Result<Buffer, BackendError> {
+        self.checked(|| self.create_buffer(desc))
     }
-    fn texture(&self, d: TextureDesc) -> Result<Texture, BackendError> {
-        self.checked(|| self.texture(d))
+
+    fn texture(&self, desc: TextureDesc) -> Result<Texture, BackendError> {
+        self.checked(|| self.create_texture(desc))
     }
-    fn shader(&self, s: &str) -> Result<Shader, BackendError> {
-        self.checked(|| self.shader(s))
+
+    fn shader(&self, source: &str) -> Result<Shader, BackendError> {
+        self.checked(|| self.create_shader(source))
     }
+
     fn sampler(&self) -> Result<Sampler, BackendError> {
-        self.checked(|| self.sampler())
+        self.checked(|| self.create_sampler())
     }
+
     fn bindings(
         &self,
-        p: &crate::device::Pipeline<Self>,
-        b: &[Binding<Self>],
+        pipeline: &CorePipeline<Self>,
+        entries: &[Binding<Self>],
     ) -> Result<Bindings, BackendError> {
-        self.checked(|| self.bindings(p, b))?
+        self.checked(|| self.create_bindings(pipeline, entries))?
     }
-    fn pipeline(&self, p: &PipelineDesc<Self>) -> Result<Pipeline, BackendError> {
-        self.checked(|| self.pipeline(p))
+
+    fn pipeline(&self, desc: &PipelineDesc<Self>) -> Result<Pipeline, BackendError> {
+        self.checked(|| self.create_pipeline(desc))
     }
+
     fn encode(&self, ops: &[Op<Self>]) -> Result<Commands, BackendError> {
-        self.checked(|| self.encode(ops))
+        self.checked(|| self.encode_ops(ops))
     }
-    fn submit(&self, c: Commands, plan: &[Dependency]) -> Result<Rc<dyn Fence>, BackendError> {
+
+    fn submit(
+        &self,
+        commands: Commands,
+        plan: &[Dependency],
+    ) -> Result<Rc<dyn Fence>, BackendError> {
         // wgpu tracks transitions on actual operations and resolves cross-submit state.
         if plan
             .iter()
-            .any(|d| d.to == Access::Presented && d.from != Access::Written)
+            .any(|dep| dep.to == Access::Presented && dep.from != Access::Written)
         {
-            return Err(err("invalid present transition"));
+            return Err(backend_error("invalid present transition"));
         }
-        let index = self.checked(|| self.q.submit([c]))?;
+
+        let index = self.checked(|| self.queue.submit([commands]))?;
         let done = Arc::new(AtomicBool::new(false));
         let flag = done.clone();
-        self.q
+        self.queue
             .on_submitted_work_done(move || flag.store(true, Ordering::Release));
+
         Ok(Rc::new(Work {
-            d: self.d.clone(),
+            device: self.device.clone(),
             index,
             done,
         }))
     }
-    fn read(
-        &self,
-        t: &crate::device::Texture<Self>,
-        dep: Dependency,
-    ) -> Result<Vec<u8>, BackendError> {
-        if dep.id != t.id() || dep.to != Access::Read {
-            return Err(err("invalid readback"));
+
+    fn read(&self, texture: &CoreTexture<Self>, dep: Dependency) -> Result<Vec<u8>, BackendError> {
+        if dep.id != texture.id() || dep.to != Access::Read {
+            return Err(backend_error("invalid readback"));
         }
-        self.checked(|| self.read(t))?
+        self.checked(|| self.read_pixels(texture))?
     }
 }

@@ -1,15 +1,17 @@
 //! Implement Backend for a cloneable device context. Native storage is held
 //! until all uses retire. Submission failure means no work was accepted.
 //! A successful fence covers the entire preceding single-queue prefix.
-use crate::{
+use crate::headless::{
     command::Op,
     device::{Binding, BufferDesc, Pipeline, PipelineDesc, Texture, TextureDesc},
     queue::Retained,
     resource::Dependency,
 };
-use std::{fmt, rc::Rc};
+use std::rc::Rc;
+use thiserror::Error;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0}")]
 pub struct BackendError(pub String);
 
 impl BackendError {
@@ -18,28 +20,15 @@ impl BackendError {
     }
 }
 
-impl fmt::Display for BackendError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for BackendError {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DisplayError {
+    #[error("display is busy")]
     Busy,
+    #[error("display is closed")]
     Closed,
+    #[error("display failed: {0}")]
     Failed(String),
 }
-
-impl fmt::Display for DisplayError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for DisplayError {}
 
 pub trait Fence {
     fn poll(&self) -> Result<bool, BackendError>;

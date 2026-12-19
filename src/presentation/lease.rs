@@ -1,19 +1,13 @@
 //! Pure lifecycle state machine for a surface lease, independent of Display and Completion.
-use std::fmt;
+use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum LeaseError {
+    #[error("surface is busy")]
     Busy,
+    #[error("surface is closed")]
     Closed,
 }
-
-impl fmt::Display for LeaseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for LeaseError {}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Lease {

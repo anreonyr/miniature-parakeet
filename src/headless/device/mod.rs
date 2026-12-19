@@ -3,45 +3,43 @@ mod handle;
 
 use crate::{
     backend::{Backend, BackendError},
-    command::CommandEncoder,
-    queue::Queue,
-    resource::Resource,
+    headless::resource::Resource,
 };
 pub use desc::{
     Attribute, BufferDesc, Format, PipelineDesc, Slot, TextureDesc, TextureUsage, Usage,
 };
 pub use handle::{Binding, Bindings, Buffer, Pipeline, Sampler, Shader, Texture};
-use std::{fmt, rc::Rc};
+use std::rc::Rc;
+use thiserror::Error;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DeviceError {
+    #[error("resource belongs to another device")]
     ForeignDevice,
+    #[error("buffer size must be non-zero and 4-byte aligned")]
     InvalidBufferSize,
+    #[error("invalid texture extent")]
     InvalidTextureExtent,
+    #[error("depth format and usage mismatch")]
     DepthFormatMismatch,
+    #[error("shader source is empty")]
     EmptyShader,
+    #[error("pipeline color format cannot be Depth32")]
     InvalidPipelineFormat,
+    #[error("pipeline attributes cannot be empty")]
     EmptyAttributes,
+    #[error("uniform slot min size must be non-zero and 4-byte aligned")]
     InvalidUniformMinSize,
+    #[error("binding count does not match pipeline layout")]
     BindingCountMismatch,
+    #[error("binding type does not match pipeline layout")]
     BindingTypeMismatch,
+    #[error("uniform binding is incompatible with slot")]
     InvalidUniformBinding,
+    #[error("texture is not sampleable")]
     TextureNotSampleable,
-    Backend(BackendError),
-}
-
-impl fmt::Display for DeviceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for DeviceError {}
-
-impl From<BackendError> for DeviceError {
-    fn from(err: BackendError) -> Self {
-        Self::Backend(err)
-    }
+    #[error(transparent)]
+    Backend(#[from] BackendError),
 }
 
 // Pure descriptor rules.
@@ -132,6 +130,13 @@ pub struct Device<B: Backend> {
 }
 
 impl<B: Backend> Device<B> {
+    pub(crate) fn new(backend: Rc<B>) -> Self {
+        Self {
+            backend,
+            token: Rc::new(()),
+        }
+    }
+
     pub(crate) fn backend(&self) -> &B {
         &self.backend
     }
@@ -150,15 +155,6 @@ impl<B: Backend> Device<B> {
 
     fn resource<T: 'static>(&self, raw: Rc<T>) -> Resource {
         Resource::create(&self.token, raw)
-    }
-
-    pub fn pair(backend: Rc<B>) -> (Self, Queue<B>) {
-        let device = Self {
-            backend,
-            token: Rc::new(()),
-        };
-        let queue = Queue::new(device.clone());
-        (device, queue)
     }
 
     pub fn create_buffer(&self, desc: BufferDesc) -> Result<Buffer<B>, DeviceError> {
@@ -217,9 +213,5 @@ impl<B: Backend> Device<B> {
             pipeline.layout.clone(),
             entries.into(),
         ))
-    }
-
-    pub fn encoder(&self) -> CommandEncoder<B> {
-        CommandEncoder::new(self.clone())
     }
 }

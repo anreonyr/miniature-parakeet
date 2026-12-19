@@ -1,6 +1,6 @@
 use super::{
-    timeline::{Completion, Retained, Timeline, TimelineError},
     window::{Lookup, Window},
+    Completion, Retained, Submission, Timeline, TimelineError,
 };
 use crate::backend::{BackendError, Fence};
 use std::{cell::Cell, rc::Rc};
@@ -41,6 +41,22 @@ impl Drop for ObserveOnDrop {
         let complete = self.timeline.observe(self.serial, false).unwrap();
         self.observed.set(complete);
     }
+}
+
+fn enqueue(
+    timeline: &Rc<Timeline>,
+    fence: Rc<dyn Fence>,
+    storage: Retained,
+) -> Result<Completion, TimelineError> {
+    let mut state = timeline.state.borrow_mut();
+    let pending = state.window.plan_submit()?;
+    let (next, serial) = state.window.commit_submit(pending);
+    state.window = next;
+    state.pending.push_back(Submission { fence, storage });
+    Ok(Completion {
+        timeline: timeline.clone(),
+        serial,
+    })
 }
 
 #[test]
@@ -91,38 +107,32 @@ fn timeline_retires_prefix_and_handles_failure_and_reentrancy() -> Result<(), Ti
         serial: 1,
         observed: observed.clone(),
     });
-    let p1 = timeline.plan_submit()?;
-    let s1 = timeline.commit_submit(p1, f1.clone(), Retained::new(vec![], Some(payload)));
-    let c1 = Completion::new(timeline.clone(), s1);
-    let p2 = timeline.plan_submit()?;
-    let s2 = timeline.commit_submit(p2, f2.clone(), Retained::new(vec![], None));
-    let c2 = Completion::new(timeline.clone(), s2);
-    assert_eq!(timeline.pending(), 2);
+    let c1 = enqueue(&timeline, f1, Retained::new(vec![], Some(payload)))?;
+    let c2 = enqueue(&timeline, f2.clone(), Retained::new(vec![], None))?;
+    assert_eq!(timeline.state.borrow().window.pending(), 2);
 
     f2.fail_wait.set(true);
     assert!(matches!(c2.wait(), Err(TimelineError::Backend(_))));
-    assert_eq!(timeline.pending(), 2);
+    assert_eq!(timeline.state.borrow().window.pending(), 2);
     assert!(!observed.get());
 
     f2.fail_wait.set(false);
-    timeline.drain()?;
-    assert_eq!(timeline.pending(), 0);
+    let latest = timeline.state.borrow().window.latest();
+    timeline.observe(latest, true)?;
+    assert_eq!(timeline.state.borrow().window.pending(), 0);
     assert!(c1.is_complete()?);
     assert!(observed.get());
 
     let f3 = Rc::new(StubFence::default());
     f3.ready.set(true);
-    let p3 = timeline.plan_submit()?;
-    let s3 = timeline.commit_submit(p3, f3, Retained::new(vec![], None));
-    let _c3 = Completion::new(timeline.clone(), s3);
-    timeline.collect()?;
-    assert_eq!(timeline.pending(), 0);
+    let _c3 = enqueue(&timeline, f3, Retained::new(vec![], None))?;
+    let latest = timeline.state.borrow().window.latest();
+    timeline.observe(latest, false)?;
+    assert_eq!(timeline.state.borrow().window.pending(), 0);
 
     let f4 = Rc::new(StubFence::default());
     f4.fail_wait.set(true);
-    let p4 = timeline.plan_submit()?;
-    let s4 = timeline.commit_submit(p4, f4.clone(), Retained::new(vec![], None));
-    let _c4 = Completion::new(timeline.clone(), s4);
+    let _c4 = enqueue(&timeline, f4.clone(), Retained::new(vec![], None))?;
     drop((c1, c2, _c3, _c4, timeline));
     assert_eq!(f4.retired.get(), 1);
     Ok(())

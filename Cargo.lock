@@ -484,6 +484,7 @@ dependencies = [
  "glam",
  "pollster",
  "raw-window-handle",
+ "thiserror",
  "wgpu",
  "winit",
 ]

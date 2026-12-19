@@ -1,6 +1,6 @@
 //! Pure 4-state resource lifecycle, dependency edge, and local transition error.
 use super::ResourceId;
-use std::fmt;
+use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Access {
@@ -13,25 +13,23 @@ pub enum Access {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
-    Write,
+    WriteFull,
+    WritePartial,
     Read,
     Present,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum StateError {
+    #[error("resource read before write")]
     ReadBeforeWrite,
+    #[error("partial write requires initialized resource")]
+    UninitializedPartialWrite,
+    #[error("present requires written target")]
     PresentWithoutWrite,
+    #[error("resource already presented")]
     AlreadyPresented,
 }
-
-impl fmt::Display for StateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for StateError {}
 
 /// Access at an operation boundary. op == operation count denotes release to display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +48,9 @@ impl Access {
     pub(crate) fn successor(self, action: Action) -> Result<Self, StateError> {
         match (self, action) {
             (Self::Presented, _) => Err(StateError::AlreadyPresented),
-            (Self::Empty | Self::Written | Self::Read, Action::Write) => Ok(Self::Written),
+            (Self::Empty | Self::Written | Self::Read, Action::WriteFull) => Ok(Self::Written),
+            (Self::Written | Self::Read, Action::WritePartial) => Ok(Self::Written),
+            (Self::Empty, Action::WritePartial) => Err(StateError::UninitializedPartialWrite),
             (Self::Written | Self::Read, Action::Read) => Ok(Self::Read),
             (Self::Empty, Action::Read) => Err(StateError::ReadBeforeWrite),
             (Self::Written, Action::Present) => Ok(Self::Presented),

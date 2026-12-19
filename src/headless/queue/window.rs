@@ -1,19 +1,14 @@
 //! Pure serial-number window state machine for prefix completion.
-use std::{fmt, ops::RangeInclusive};
+use std::ops::RangeInclusive;
+use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum WindowError {
+    #[error("submission serial counter exhausted")]
     CounterExhausted,
+    #[error("unknown submission serial")]
     UnknownSubmission,
 }
-
-impl fmt::Display for WindowError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for WindowError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Lookup {
@@ -22,7 +17,7 @@ pub(super) enum Lookup {
     Unknown,
 }
 
-pub(super) struct PendingSubmit {
+pub(crate) struct PendingSubmit {
     serial: u64,
 }
 

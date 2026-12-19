@@ -1,7 +1,14 @@
-use super::pass::{BufferSlot, PassError, PassState, PipelineSpec};
+use super::{
+    ir::RenderDesc,
+    pass::{BufferSlot, PassError, PassState, PipelineSpec},
+    CommandEncoder,
+};
 use crate::{
-    device::{Format, Slot},
-    resource::Resource,
+    headless::{
+        device::{Device, Format, Slot, TextureDesc, TextureUsage},
+        resource::Resource,
+    },
+    validation::Validator,
 };
 use std::rc::Rc;
 
@@ -42,6 +49,9 @@ fn pass_state_pipeline_and_binding_transitions() -> Result<(), PassError> {
         state.bind_resources(&[], vec![]),
         Err(PassError::IncompatibleBindingLayout)
     );
+    // Failed bind leaves prior NeedsBindings state intact.
+    assert_eq!(state.draw_reads(3).err(), Some(PassError::MissingBindings));
+
     state.bind_resources(&layout, vec![uniform.clone()])?;
     assert_eq!(state.draw_reads(3).err(), Some(PassError::VerticesTooShort));
 
@@ -71,4 +81,38 @@ fn pass_state_pipeline_and_binding_transitions() -> Result<(), PassError> {
     let reads = state.draw_reads(3)?;
     assert!(reads.bindings.is_empty());
     Ok(())
+}
+
+#[test]
+fn render_pass_drop_commits_and_restores_encoder() {
+    let validator = Rc::new(Validator::default());
+    let (device, _queue) = Device::pair(validator.clone());
+    let target = device
+        .create_texture(TextureDesc {
+            width: 4,
+            height: 4,
+            format: Format::Rgba8,
+            usage: TextureUsage::Color,
+        })
+        .unwrap();
+    let mut encoder = CommandEncoder::new(&device);
+    {
+        let _pass = encoder
+            .begin_render(RenderDesc {
+                color: &target,
+                depth: None,
+                clear: [0.; 4],
+            })
+            .unwrap();
+    }
+    encoder
+        .begin_render(RenderDesc {
+            color: &target,
+            depth: None,
+            clear: [1.; 4],
+        })
+        .unwrap()
+        .end();
+    encoder.finish().unwrap();
+    assert_eq!(validator.operations.get(), 2);
 }

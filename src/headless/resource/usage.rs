@@ -54,31 +54,38 @@ impl Resources {
         self.entry(resource);
     }
 
-    /// Pure successor calculation for one or more resource events.
-    /// Validates every local transition (including duplicate IDs in the batch)
-    /// without mutating `self`.
+    /// Pure successor calculation for a concurrent batch of resource events.
+    /// Merges duplicate reads and rejects any other same-resource collision
+    /// regardless of event order without mutating `self`.
     pub(crate) fn plan_steps<'a>(
         &self,
         events: impl IntoIterator<Item = (&'a Resource, RecordingEvent)>,
-    ) -> Result<StepPlan<'a>, RecordingError> {
-        let mut steps: Vec<(&'a Resource, Recording, Action)> = Vec::new();
+    ) -> Result<StepPlan, RecordingError> {
+        let mut merged: Vec<(&'a Resource, RecordingEvent)> = Vec::new();
         for (resource, event) in events {
             let id = resource.id();
-            let current = steps
-                .iter()
-                .rev()
-                .find(|(seen, _, _)| seen.id() == id)
-                .map_or_else(|| self.current(resource), |&(_, state, _)| state);
-            let (next, action) = current.successor(event)?;
-            steps.push((resource, next, action));
+            if let Some((_, existing)) = merged.iter().find(|(seen, _)| seen.id() == id) {
+                if *existing == RecordingEvent::Use(Action::Read)
+                    && event == RecordingEvent::Use(Action::Read)
+                {
+                    continue;
+                }
+                return Err(RecordingError::ConflictingUse);
+            }
+            merged.push((resource, event));
+        }
+        let mut steps: Vec<(Resource, Recording, Action)> = Vec::with_capacity(merged.len());
+        for (resource, event) in merged {
+            let (next, action) = self.current(resource).successor(event)?;
+            steps.push((resource.clone(), next, action));
         }
         Ok(StepPlan(steps))
     }
 
     /// Infallible write-back for a validated `StepPlan`.
-    pub(crate) fn apply_steps(&mut self, op: usize, plan: StepPlan<'_>) {
+    pub(crate) fn apply_steps(&mut self, op: usize, plan: StepPlan) {
         for (resource, next, action) in plan.0 {
-            self.append(resource, op, next, action);
+            self.append(&resource, op, next, action);
         }
     }
 
@@ -125,7 +132,7 @@ impl Resources {
 }
 
 /// Validated local recording transitions ready for infallible write-back.
-pub(crate) struct StepPlan<'a>(Vec<(&'a Resource, Recording, Action)>);
+pub(crate) struct StepPlan(Vec<(Resource, Recording, Action)>);
 
 /// Consumed only after acceptance. Dropping the plan publishes nothing.
 pub(crate) struct Prepared {

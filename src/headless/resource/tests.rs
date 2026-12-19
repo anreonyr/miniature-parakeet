@@ -51,14 +51,19 @@ fn independent_local_transitions() {
         ready.successor(RecordingEvent::Barrier),
         Err(RecordingError::NoPendingUpload)
     );
-    assert_eq!(write_action, Action::Write);
+    assert_eq!(write_action, Action::WriteFull);
     assert_eq!(read_action, Action::Read);
 
     assert_eq!(
         Empty.successor(Action::Read),
         Err(StateError::ReadBeforeWrite)
     );
+    assert_eq!(
+        Empty.successor(Action::WritePartial),
+        Err(StateError::UninitializedPartialWrite)
+    );
     let written = Empty.successor(write_action).unwrap();
+    assert_eq!(written.successor(Action::WritePartial), Ok(Written));
     assert_eq!(written.successor(read_action), Ok(Read));
     assert!(!Empty.initialized());
     assert_eq!(
@@ -66,14 +71,14 @@ fn independent_local_transitions() {
         Err(StateError::PresentWithoutWrite)
     );
     let shown = Empty
-        .successor(Action::Write)
+        .successor(Action::WriteFull)
         .unwrap()
         .successor(Action::Present)
         .unwrap();
     assert!(shown.initialized());
     assert_eq!(shown, Presented);
     assert_eq!(
-        shown.successor(Action::Write),
+        shown.successor(Action::WriteFull),
         Err(StateError::AlreadyPresented)
     );
 }
@@ -84,7 +89,7 @@ fn partial_draw_is_not_recorded() -> Result<(), Box<dyn std::error::Error>> {
     let make = || Resource::create(&owner, Rc::new(()));
     let (src, vertices, indices) = (make(), make(), make());
     let mut write = Resources::default();
-    write.step(&src, 0, RecordingEvent::Use(Action::Write))?;
+    write.step(&src, 0, RecordingEvent::Use(Action::WriteFull))?;
     write.prepare()?.commit();
 
     let mut recording = Resources::default();
@@ -121,7 +126,7 @@ fn single_resource_transition_publishes_only_on_commit() {
         color.transition(0, Action::Read).err(),
         Some(StateError::ReadBeforeWrite)
     );
-    let (dep, update) = color.transition(0, Action::Write).unwrap();
+    let (dep, update) = color.transition(0, Action::WriteFull).unwrap();
     assert_eq!((dep.from, dep.to), (Empty, Written));
     assert_eq!(color.last(), Empty);
     update.commit();
@@ -134,14 +139,15 @@ fn single_resource_transition_publishes_only_on_commit() {
 }
 
 #[test]
-fn step_all_handles_duplicate_resource_in_same_batch() -> Result<(), Box<dyn std::error::Error>> {
+fn step_all_handles_duplicate_reads_and_commutative_conflicts(
+) -> Result<(), Box<dyn std::error::Error>> {
     let owner = Rc::new(());
     let tex = Resource::create(&owner, Rc::new(()));
     let buf = Resource::create(&owner, Rc::new(()));
 
     let mut init = Resources::default();
-    init.step(&tex, 0, RecordingEvent::Use(Action::Write))?;
-    init.step(&buf, 0, RecordingEvent::Use(Action::Write))?;
+    init.step(&tex, 0, RecordingEvent::Use(Action::WriteFull))?;
+    init.step(&buf, 0, RecordingEvent::Use(Action::WriteFull))?;
     init.prepare()?.commit();
 
     let mut recording = Resources::default();
@@ -159,11 +165,22 @@ fn step_all_handles_duplicate_resource_in_same_batch() -> Result<(), Box<dyn std
                 [
                     (&buf, RecordingEvent::Use(Action::Read)),
                     (&buf, RecordingEvent::Upload),
+                ],
+            )
+            .err(),
+        Some(RecordingError::ConflictingUse)
+    );
+    assert_eq!(
+        recording
+            .step_all(
+                1,
+                [
+                    (&buf, RecordingEvent::Upload),
                     (&buf, RecordingEvent::Use(Action::Read)),
                 ],
             )
             .err(),
-        Some(RecordingError::MissingBarrierBeforeUse)
+        Some(RecordingError::ConflictingUse)
     );
     recording.finish()?;
     let prepared = recording.prepare()?;
@@ -188,7 +205,7 @@ fn upload_and_read_equivalence() {
     for initialized in [false, true] {
         let initial = if initialized {
             Empty
-                .successor(Action::Write)
+                .successor(Action::WriteFull)
                 .unwrap()
                 .successor(Action::Read)
                 .unwrap()

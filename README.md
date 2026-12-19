@@ -2,7 +2,7 @@
 
 本副本沿用 0.3.0 包版本，仅验证资源身份与两个局部状态机。设计、边界及测试见 [S1.md](S1.md)。运行 `sh verify.sh` 可复核构建与原有及新增测试。
 
-单线程、单设备、单队列。核心库只使用 Rust 标准库。默认特性 wgpu-backend 提供实际渲染；关闭后仍可用验证后端和外部实现。示例位于 examples/cube，由应用管理两份 FrameSlot。
+单线程、单设备、单队列。核心库只依赖 Rust 标准库与 `thiserror`。默认特性 wgpu-backend 提供实际渲染；关闭后仍可用验证后端和外部实现。示例位于 examples/cube，由应用管理两份 FrameSlot。
 
 ## 构建
 
@@ -29,15 +29,13 @@ cargo test --locked --all-targets -- --include-ignored --test-threads=1
 ```rust
 use gpu::*;
 let (device, mut queue, mut surface) = Device::validation();
-let mut encoder = device.encoder();
-encoder.begin_render(RenderDesc {
-    color: Target::Frame(surface.acquire()?),
+let mut encoder = FrameEncoder::new(&device, surface.acquire()?);
+encoder.begin_render(FrameRenderDesc {
     depth: None,
     clear: [0.1, 0.2, 0.3, 1.0],
-})?;
-encoder.end_render()?;
-let done = queue.submit_frame(encoder.finish()?)?;
-assert_eq!(surface.close(), Err(SurfaceError::Lease(LeaseError::Busy)));
+})?.end();
+let done = present(&mut queue, &mut surface, encoder.finish()?)?;
+assert_eq!(surface.close(), Err(CloseError::Lease(LeaseError::Busy)));
 done.wait()?;
 assert_eq!(queue.pending(), 0);
 surface.close()?;

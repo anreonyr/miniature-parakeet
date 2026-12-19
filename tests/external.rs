@@ -82,7 +82,7 @@ fn external_backend() -> Result<(), Box<dyn std::error::Error>> {
         size: 16,
         usage: Usage::Uniform,
     })?;
-    q.write_buffer(&b, 0, &[1; 16])?.wait()?;
+    write_buffer(&mut q, &b, 0, &[1; 16])?.wait()?;
     assert_eq!(q.pending(), 0);
     Ok(())
 }

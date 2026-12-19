@@ -1,27 +1,26 @@
 //! Non-generic state machine for binding slots inside an active render pass.
-use crate::{
+use crate::headless::{
     device::{Format, Slot},
     resource::Resource,
 };
-use std::{fmt, rc::Rc};
+use std::rc::Rc;
+use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum PassError {
+    #[error("pipeline does not match render pass attachments")]
     AttachmentMismatch,
+    #[error("bindings do not match active pipeline layout")]
     IncompatibleBindingLayout,
+    #[error("no pipeline bound")]
     MissingPipeline,
+    #[error("pipeline requires bindings before draw")]
     MissingBindings,
+    #[error("vertex buffer is shorter than vertex stride")]
     VerticesTooShort,
+    #[error("index buffer is shorter than index count")]
     IndicesTooShort,
 }
-
-impl fmt::Display for PassError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for PassError {}
 
 pub(super) struct PipelineSpec {
     pub(super) color: Format,

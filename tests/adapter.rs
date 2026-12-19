@@ -17,19 +17,19 @@ fn shader_failure_is_recoverable() -> TestResult<()> {
         format: Format::Rgba8,
         usage: TextureUsage::Color,
     })?;
-    let mut e = d.encoder();
-    e.begin_render(RenderDesc {
-        color: Target::Texture(&t),
+    let mut e = CommandEncoder::new(&d);
+    let mut pass = e.begin_render(RenderDesc {
+        color: &t,
         depth: None,
         clear: [1., 0., 0., 1.],
     })?;
     assert_eq!(
-        e.draw_indexed(3),
+        pass.draw_indexed(3),
         Err(CommandError::Pass(PassError::MissingPipeline))
     );
-    e.end_render()?;
-    q.submit(e.finish()?)?.wait()?;
-    assert_eq!(q.read_rgba(&t)?, [255, 0, 0, 255].repeat(6));
+    pass.end();
+    submit(&mut q, e.finish()?)?.wait()?;
+    assert_eq!(read_rgba(&mut q, &t)?, [255, 0, 0, 255].repeat(6));
     Ok(())
 }
 
@@ -47,11 +47,11 @@ fn compact_rows() -> TestResult<()> {
         size: 24,
         usage: Usage::Staging,
     })?;
-    q.write_buffer(&b, 0, &[255; 24])?;
-    let mut e = d.encoder();
+    write_buffer(&mut q, &b, 0, &[255; 24])?;
+    let mut e = CommandEncoder::new(&d);
     e.copy_to_texture(&b, 0, &t, 12)?;
     e.transition(&t)?;
-    q.submit(e.finish()?)?.wait()?;
+    submit(&mut q, e.finish()?)?.wait()?;
     Ok(q.drain()?)
 }
 
@@ -69,16 +69,16 @@ fn unused_vertex_binding_still_clears() -> TestResult<()> {
         size: 64,
         usage: Usage::Vertex,
     })?;
-    let mut e = d.encoder();
-    e.begin_render(RenderDesc {
-        color: Target::Texture(&t),
+    let mut e = CommandEncoder::new(&d);
+    let mut pass = e.begin_render(RenderDesc {
+        color: &t,
         depth: None,
         clear: [0., 1., 0., 1.],
     })?;
-    e.bind_vertex_buffer(&b)?;
-    e.end_render()?;
+    pass.bind_vertex_buffer(&b)?;
+    pass.end();
     drop(b);
-    q.submit(e.finish()?)?.wait()?;
-    assert_eq!(q.read_rgba(&t)?, [0, 255, 0, 255].repeat(16));
+    submit(&mut q, e.finish()?)?.wait()?;
+    assert_eq!(read_rgba(&mut q, &t)?, [0, 255, 0, 255].repeat(16));
     Ok(())
 }

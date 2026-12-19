@@ -98,8 +98,8 @@ impl<B: gpu::backend::Backend> Cube<B> {
         data[..vb.len()].copy_from_slice(vb);
         data[vb.len()..vb.len() + ib.len()].copy_from_slice(ib);
         data[pixel_offset as usize..].copy_from_slice(&pixels);
-        q.write_buffer(&staging, 0, &data)?;
-        let mut upload = d.encoder();
+        write_buffer(q, &staging, 0, &data)?;
+        let mut upload = CommandEncoder::new(d);
         upload.copy_buffer(&staging, 0, &vertices)?;
         upload.copy_buffer(&staging, index_offset, &indices)?;
         upload.copy_to_texture(&staging, pixel_offset, &texture, 256)?;
@@ -108,7 +108,7 @@ impl<B: gpu::backend::Backend> Cube<B> {
         upload.transition(&texture)?;
         let commands = upload.finish()?;
         drop(staging);
-        q.submit(commands)?.wait()?;
+        submit(q, commands)?.wait()?;
         q.collect()?;
         let shader = d.create_shader(include_str!("cube.wgsl"))?;
         let pipeline = d.create_pipeline(PipelineDesc {
@@ -154,33 +154,27 @@ impl<B: gpu::backend::Backend> Cube<B> {
             projection,
         })
     }
-    fn record(
-        &mut self,
-        d: &Device<B>,
-        q: &mut Queue<B>,
-        slot: usize,
-        color: Target<'_, B>,
-        time: f32,
-    ) -> AppResult<CommandBuffer<B>> {
+    fn prepare_slot(&mut self, q: &mut Queue<B>, slot: usize, time: f32) -> AppResult<()> {
         let slot = &mut self.slots[slot];
         slot.wait_ready()?;
         let m = self.projection
             * Mat4::from_rotation_x(-0.42)
             * Mat4::from_rotation_y(time * 0.85 + 0.55);
-        q.write_buffer(&slot.uniform, 0, bytemuck::cast_slice(&m.to_cols_array()))?;
-        let mut cmd = d.encoder();
-        cmd.begin_render(RenderDesc {
-            color,
-            depth: Some(&slot.depth),
-            clear: [0.012, 0.021, 0.042, 1.],
-        })?;
-        cmd.bind_pipeline(&self.pipeline)?;
-        cmd.bind_resources(&slot.bindings)?;
-        cmd.bind_vertex_buffer(&self.vertices)?;
-        cmd.bind_index_buffer(&self.indices)?;
-        cmd.draw_indexed(36)?;
-        cmd.end_render()?;
-        Ok(cmd.finish()?)
+        write_buffer(
+            q,
+            &slot.uniform,
+            0,
+            bytemuck::cast_slice(&m.to_cols_array()),
+        )?;
+        Ok(())
+    }
+    fn draw(&self, pass: &mut RenderPass<'_, B>, slot: usize) -> AppResult<()> {
+        pass.bind_pipeline(&self.pipeline)?;
+        pass.bind_resources(&self.slots[slot].bindings)?;
+        pass.bind_vertex_buffer(&self.vertices)?;
+        pass.bind_index_buffer(&self.indices)?;
+        pass.draw_indexed(36)?;
+        Ok(())
     }
 }
 fn main() -> AppResult<()> {
@@ -209,14 +203,15 @@ fn main() -> AppResult<()> {
         } => {
             let mut draw = || -> AppResult<()> {
                 let frame = surface.acquire()?;
-                let cmd = cube.record(
-                    &d,
-                    &mut q,
-                    slot,
-                    Target::Frame(frame),
-                    start.elapsed().as_secs_f32(),
-                )?;
-                cube.slots[slot].mark_in_flight(q.submit_frame(cmd)?);
+                cube.prepare_slot(&mut q, slot, start.elapsed().as_secs_f32())?;
+                let mut cmd = FrameEncoder::new(&d, frame);
+                let mut pass = cmd.begin_render(FrameRenderDesc {
+                    depth: Some(&cube.slots[slot].depth),
+                    clear: [0.012, 0.021, 0.042, 1.],
+                })?;
+                cube.draw(&mut pass, slot)?;
+                pass.end();
+                cube.slots[slot].mark_in_flight(present(&mut q, &mut surface, cmd.finish()?)?);
                 slot ^= 1;
                 Ok(())
             };
@@ -261,14 +256,23 @@ mod tests {
                 usage: TextureUsage::Color,
                 format,
             })?;
-            let cmd = cube.record(&d, &mut q, i % 2, Target::Texture(&t), i as f32 * 0.4)?;
-            cube.slots[i % 2].mark_in_flight(q.submit(cmd)?);
+            let slot = i % 2;
+            cube.prepare_slot(&mut q, slot, i as f32 * 0.4)?;
+            let mut cmd = CommandEncoder::new(&d);
+            let mut pass = cmd.begin_render(RenderDesc {
+                color: &t,
+                depth: Some(&cube.slots[slot].depth),
+                clear: [0.012, 0.021, 0.042, 1.],
+            })?;
+            cube.draw(&mut pass, slot)?;
+            pass.end();
+            cube.slots[slot].mark_in_flight(submit(&mut q, cmd.finish()?)?);
             targets.push(t);
         }
         drop(cube);
         let frames = targets
             .iter()
-            .map(|t| q.read_rgba(t))
+            .map(|t| read_rgba(&mut q, t))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         for f in &frames {
             assert_eq!(f.len(), 65 * 64 * 4);
