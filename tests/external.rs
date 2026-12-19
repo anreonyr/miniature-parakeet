@@ -80,9 +80,9 @@ fn external_backend() -> Result<(), Box<dyn std::error::Error>> {
     let (d, mut q) = Device::pair(Rc::new(Driver));
     let b = d.create_buffer(BufferDesc {
         size: 16,
-        usage: Usage::Uniform,
+        usage: BufferUsage::Uniform,
     })?;
-    write_buffer(&mut q, &b, 0, &[1; 16])?.wait()?;
+    q.write_buffer(&b, 0, &[1; 16])?.wait()?;
     assert_eq!(q.pending(), 0);
     Ok(())
 }

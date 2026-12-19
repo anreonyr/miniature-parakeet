@@ -17,10 +17,6 @@ pub(super) enum Lookup {
     Unknown,
 }
 
-pub(crate) struct PendingSubmit {
-    serial: u64,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Window {
     submitted: u64,
@@ -38,22 +34,17 @@ impl Window {
         }
     }
 
-    pub(super) fn plan_submit(self) -> Result<PendingSubmit, WindowError> {
-        let serial = self
-            .submitted
+    pub(super) fn next_serial(self) -> Result<u64, WindowError> {
+        self.submitted
             .checked_add(1)
-            .ok_or(WindowError::CounterExhausted)?;
-        Ok(PendingSubmit { serial })
+            .ok_or(WindowError::CounterExhausted)
     }
 
-    pub(super) fn commit_submit(self, pending: PendingSubmit) -> (Self, u64) {
-        (
-            Self {
-                submitted: pending.serial,
-                completed: self.completed,
-            },
-            pending.serial,
-        )
+    pub(super) fn push(self, serial: u64) -> Self {
+        Self {
+            submitted: serial,
+            completed: self.completed,
+        }
     }
 
     pub(super) fn complete(self, serial: u64) -> (Self, usize) {

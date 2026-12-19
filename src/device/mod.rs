@@ -3,10 +3,10 @@ mod handle;
 
 use crate::{
     backend::{Backend, BackendError},
-    headless::resource::Resource,
+    resource::Resource,
 };
 pub use desc::{
-    Attribute, BufferDesc, Format, PipelineDesc, Slot, TextureDesc, TextureUsage, Usage,
+    Attribute, BufferDesc, BufferUsage, Format, PipelineDesc, Slot, TextureDesc, TextureUsage,
 };
 pub use handle::{Binding, Bindings, Buffer, Pipeline, Sampler, Shader, Texture};
 use std::rc::Rc;
@@ -100,7 +100,7 @@ fn validate_bindings<B: Backend>(
                 if !device.owns(&buffer.inner) {
                     return Err(DeviceError::ForeignDevice);
                 }
-                if buffer.desc.usage != Usage::Uniform || buffer.desc.size < *min_size {
+                if buffer.desc.usage != BufferUsage::Uniform || buffer.desc.size < *min_size {
                     return Err(DeviceError::InvalidUniformBinding);
                 }
             }
@@ -154,31 +154,35 @@ impl<B: Backend> Device<B> {
     }
 
     fn resource<T: 'static>(&self, raw: Rc<T>) -> Resource {
-        Resource::create(&self.token, raw)
+        Resource::new(&self.token, raw)
     }
 
     pub fn create_buffer(&self, desc: BufferDesc) -> Result<Buffer<B>, DeviceError> {
         validate_buffer_desc(desc)?;
         let raw = Rc::new(self.backend.buffer(desc)?);
-        Ok(Buffer::new(raw.clone(), self.resource(raw), desc))
+        let inner = self.resource(raw.clone());
+        Ok(Buffer { raw, inner, desc })
     }
 
     pub fn create_texture(&self, desc: TextureDesc) -> Result<Texture<B>, DeviceError> {
         validate_texture_desc(desc)?;
         let raw = Rc::new(self.backend.texture(desc)?);
-        Ok(Texture::new(raw.clone(), self.resource(raw), desc))
+        let inner = self.resource(raw.clone());
+        Ok(Texture { raw, inner, desc })
     }
 
     /// WGSL is the portable input for this version. Entry points are vertex and fragment.
     pub fn create_shader(&self, source: &str) -> Result<Shader<B>, DeviceError> {
         validate_shader_source(source)?;
         let raw = Rc::new(self.backend.shader(source)?);
-        Ok(Shader::new(raw.clone(), self.resource(raw)))
+        let inner = self.resource(raw.clone());
+        Ok(Shader { raw, inner })
     }
 
     pub fn create_sampler(&self) -> Result<Sampler<B>, DeviceError> {
         let raw = Rc::new(self.backend.sampler()?);
-        Ok(Sampler::new(raw.clone(), self.resource(raw)))
+        let inner = self.resource(raw.clone());
+        Ok(Sampler { raw, inner })
     }
 
     pub fn create_pipeline(&self, desc: PipelineDesc<'_, B>) -> Result<Pipeline<B>, DeviceError> {
@@ -187,14 +191,15 @@ impl<B: Backend> Device<B> {
         }
         let stride = validate_pipeline_desc(&desc)?;
         let raw = Rc::new(self.backend.pipeline(&desc)?);
-        Ok(Pipeline::new(
-            raw.clone(),
-            self.resource(raw),
-            desc.color,
-            desc.depth_test,
-            desc.layout.into(),
+        let inner = self.resource(raw.clone());
+        Ok(Pipeline {
+            raw,
+            inner,
+            color: desc.color,
+            depth: desc.depth_test,
+            layout: desc.layout.into(),
             stride,
-        ))
+        })
     }
 
     pub fn create_bindings(
@@ -207,11 +212,12 @@ impl<B: Backend> Device<B> {
         }
         validate_bindings(self, pipeline, &entries)?;
         let raw = Rc::new(self.backend.bindings(pipeline, &entries)?);
-        Ok(Bindings::new(
-            raw.clone(),
-            self.resource(raw),
-            pipeline.layout.clone(),
-            entries.into(),
-        ))
+        let inner = self.resource(raw.clone());
+        Ok(Bindings {
+            raw,
+            inner,
+            layout: pipeline.layout.clone(),
+            resources: entries.into(),
+        })
     }
 }

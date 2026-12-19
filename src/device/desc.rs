@@ -11,7 +11,7 @@ pub enum Format {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Usage {
+pub enum BufferUsage {
     Staging,
     Vertex,
     Index,
@@ -21,7 +21,7 @@ pub enum Usage {
 #[derive(Clone, Copy)]
 pub struct BufferDesc {
     pub size: u64,
-    pub usage: Usage,
+    pub usage: BufferUsage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

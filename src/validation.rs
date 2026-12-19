@@ -1,15 +1,11 @@
 //! Deterministic validation backend. It never renders pixels.
 use crate::{
     backend::{Backend, BackendError, Display, DisplayError, Fence, Image},
-    headless::{
-        command::{Draw, Op, Transfer},
-        device::{
-            Binding, BufferDesc, Device, Format, Pipeline, PipelineDesc, Texture, TextureDesc,
-        },
-        queue::{Queue, Retained},
-        resource::{Access, Dependency, ResourceId},
-    },
+    command::{Draw, Op, Transfer},
+    device::{Binding, BufferDesc, Device, Format, Pipeline, PipelineDesc, Texture, TextureDesc},
     presentation::Presenter,
+    queue::{Access, Dependency, Queue, Retained},
+    resource::ResourceId,
 };
 use std::{
     cell::{Cell, RefCell},

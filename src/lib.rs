@@ -2,38 +2,45 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
-mod headless;
+mod command;
+mod device;
 mod presentation;
+mod queue;
+mod resource;
 #[cfg(test)]
 mod tests;
 pub mod validation;
 #[cfg(feature = "wgpu-backend")]
 pub mod webgpu;
 
-// 1. Backend protocol errors
+// 1. Backend protocol errors (IR types live under `gpu::backend`)
 pub use backend::{BackendError, DisplayError};
 
-// 2. Device, handles, and resource lifecycle
-pub use headless::{
-    Access, Attribute, Binding, Bindings, Buffer, BufferDesc, Dependency, Device, DeviceError,
-    Format, Pipeline, PipelineDesc, RecordingError, ResourceId, Sampler, Shader, Slot, StateError,
-    Texture, TextureDesc, TextureUsage, Usage,
+// 2. Stage 1 — Device, handles, and command recording
+pub use command::{
+    ColorTarget, CommandBuffer, CommandEncoder, CommandError, PassError, RecordingError,
+    RenderDesc, RenderPass,
+};
+pub use device::{
+    Attribute, Binding, Bindings, Buffer, BufferDesc, BufferUsage, Device, DeviceError, Format,
+    Pipeline, PipelineDesc, Sampler, Shader, Slot, Texture, TextureDesc, TextureUsage,
 };
 
-// 3. Command recording (offscreen encoder & scoped render pass)
-pub use headless::{
-    Attachment, CommandBuffer, CommandEncoder, CommandError, Draw, Op, Pass, PassError, RenderDesc,
-    RenderPass, Transfer,
+// 3. Stage 2 — Execution timeline (`Queue`)
+pub use queue::{
+    AccessError, Completion, Queue, ReadbackError, SubmitError, TimelineError, WindowError,
+    WriteError,
 };
 
-// 4. Queue timeline & joint offscreen operations
-pub use headless::{
-    read_rgba, submit, write_buffer, Completion, Queue, ReadbackError, Retained, SubmitError,
-    TimelineError, WindowError, WriteError,
-};
-
-// 5. Presentation (display lease × queue completion)
+// 4. Stage 3 — Display presentation (`Queue × Presenter`)
 pub use presentation::{
-    present, CloseError, Frame, FrameCommandBuffer, FrameEncoder, FrameRenderDesc, LeaseError,
-    PresentError, Presenter, SurfaceError,
+    present, AcquireError, CloseError, Frame, LeaseError, PresentError, Presenter,
 };
+
+impl<B: backend::Backend> Device<B> {
+    pub fn pair(backend: std::rc::Rc<B>) -> (Self, Queue<B>) {
+        let device = Self::new(backend);
+        let queue = Queue::new(device.clone());
+        (device, queue)
+    }
+}

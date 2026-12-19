@@ -1,11 +1,11 @@
 //! Implement Backend for a cloneable device context. Native storage is held
 //! until all uses retire. Submission failure means no work was accepted.
 //! A successful fence covers the entire preceding single-queue prefix.
-use crate::headless::{
-    command::Op,
-    device::{Binding, BufferDesc, Pipeline, PipelineDesc, Texture, TextureDesc},
-    queue::Retained,
-    resource::Dependency,
+use crate::device::{Binding, BufferDesc, Pipeline, PipelineDesc, Texture, TextureDesc};
+pub use crate::{
+    command::{Attachment, Draw, Op, Pass, Transfer},
+    queue::{Access, Dependency, Retained},
+    resource::ResourceId,
 };
 use std::rc::Rc;
 use thiserror::Error;
@@ -57,14 +57,14 @@ pub trait Backend: Clone + 'static {
     type Bindings: 'static;
     type Target: 'static;
     type Commands;
-    fn buffer(&self, d: BufferDesc) -> Result<Self::Buffer, BackendError>;
-    fn texture(&self, d: TextureDesc) -> Result<Self::Texture, BackendError>;
-    fn shader(&self, s: &str) -> Result<Self::Shader, BackendError>;
+    fn buffer(&self, desc: BufferDesc) -> Result<Self::Buffer, BackendError>;
+    fn texture(&self, desc: TextureDesc) -> Result<Self::Texture, BackendError>;
+    fn shader(&self, source: &str) -> Result<Self::Shader, BackendError>;
     fn sampler(&self) -> Result<Self::Sampler, BackendError>;
-    fn pipeline(&self, p: &PipelineDesc<Self>) -> Result<Self::Pipeline, BackendError>;
+    fn pipeline(&self, desc: &PipelineDesc<Self>) -> Result<Self::Pipeline, BackendError>;
     fn bindings(
         &self,
-        p: &Pipeline<Self>,
+        pipeline: &Pipeline<Self>,
         entries: &[Binding<Self>],
     ) -> Result<Self::Bindings, BackendError>;
     /// Honor operations in order, including dependencies on earlier submissions.
@@ -73,8 +73,15 @@ pub trait Backend: Clone + 'static {
     /// must be honored at its op boundary by native barriers or implicit tracking.
     /// Transfer destinations are made readable by Barrier. Attachment contents
     /// are discarded at pass start. Present follows the last color write.
-    fn submit(&self, c: Self::Commands, plan: &[Dependency])
-        -> Result<Rc<dyn Fence>, BackendError>;
+    fn submit(
+        &self,
+        commands: Self::Commands,
+        plan: &[Dependency],
+    ) -> Result<Rc<dyn Fence>, BackendError>;
     /// Synchronous readback after queue drain.
-    fn read(&self, t: &Texture<Self>, dependency: Dependency) -> Result<Vec<u8>, BackendError>;
+    fn read(
+        &self,
+        texture: &Texture<Self>,
+        dependency: Dependency,
+    ) -> Result<Vec<u8>, BackendError>;
 }

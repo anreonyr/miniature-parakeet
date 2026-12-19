@@ -19,7 +19,7 @@ fn shader_failure_is_recoverable() -> TestResult<()> {
     })?;
     let mut e = CommandEncoder::new(&d);
     let mut pass = e.begin_render(RenderDesc {
-        color: &t,
+        color: (&t).into(),
         depth: None,
         clear: [1., 0., 0., 1.],
     })?;
@@ -28,8 +28,8 @@ fn shader_failure_is_recoverable() -> TestResult<()> {
         Err(CommandError::Pass(PassError::MissingPipeline))
     );
     pass.end();
-    submit(&mut q, e.finish()?)?.wait()?;
-    assert_eq!(read_rgba(&mut q, &t)?, [255, 0, 0, 255].repeat(6));
+    q.submit(e.finish()?)?.wait()?;
+    assert_eq!(q.read_rgba(&t)?, [255, 0, 0, 255].repeat(6));
     Ok(())
 }
 
@@ -45,13 +45,13 @@ fn compact_rows() -> TestResult<()> {
     })?;
     let b = d.create_buffer(BufferDesc {
         size: 24,
-        usage: Usage::Staging,
+        usage: BufferUsage::Staging,
     })?;
-    write_buffer(&mut q, &b, 0, &[255; 24])?;
+    q.write_buffer(&b, 0, &[255; 24])?;
     let mut e = CommandEncoder::new(&d);
     e.copy_to_texture(&b, 0, &t, 12)?;
     e.transition(&t)?;
-    submit(&mut q, e.finish()?)?.wait()?;
+    q.submit(e.finish()?)?.wait()?;
     Ok(q.drain()?)
 }
 
@@ -67,18 +67,18 @@ fn unused_vertex_binding_still_clears() -> TestResult<()> {
     })?;
     let b = d.create_buffer(BufferDesc {
         size: 64,
-        usage: Usage::Vertex,
+        usage: BufferUsage::Vertex,
     })?;
     let mut e = CommandEncoder::new(&d);
     let mut pass = e.begin_render(RenderDesc {
-        color: &t,
+        color: (&t).into(),
         depth: None,
         clear: [0., 1., 0., 1.],
     })?;
     pass.bind_vertex_buffer(&b)?;
     pass.end();
     drop(b);
-    submit(&mut q, e.finish()?)?.wait()?;
-    assert_eq!(read_rgba(&mut q, &t)?, [0, 255, 0, 255].repeat(16));
+    q.submit(e.finish()?)?.wait()?;
+    assert_eq!(q.read_rgba(&t)?, [0, 255, 0, 255].repeat(16));
     Ok(())
 }

@@ -1,16 +1,14 @@
 //! Only this module depends on wgpu.
 use crate::{
     backend::{Backend, BackendError, Display, DisplayError, Fence, Image},
-    headless::{
-        command::{Attachment, Draw, Op},
-        device::{
-            Attribute, Binding, BufferDesc, Device as CoreDevice, Format, Pipeline as CorePipeline,
-            PipelineDesc, Slot, Texture as CoreTexture, TextureDesc, TextureUsage, Usage,
-        },
-        queue::{Queue as CoreQueue, Retained},
-        resource::{Access, Dependency},
+    command::{Attachment, Draw, Op},
+    device::{
+        Attribute, Binding, BufferDesc, BufferUsage, Device as CoreDevice, Format,
+        Pipeline as CorePipeline, PipelineDesc, Slot, Texture as CoreTexture, TextureDesc,
+        TextureUsage,
     },
     presentation::Presenter,
+    queue::{Access, Dependency, Queue as CoreQueue, Retained},
 };
 use std::{
     cell::RefCell,
@@ -22,8 +20,8 @@ use std::{
 };
 use wgpu::{util::DeviceExt, *};
 
-pub(crate) type Surface = wgpu::Surface<'static>;
-pub(crate) use wgpu::{
+type Surface = wgpu::Surface<'static>;
+use wgpu::{
     BindGroup as Bindings, Buffer, CommandBuffer as Commands, RenderPipeline as Pipeline, Sampler,
     ShaderModule as Shader, SubmissionIndex as Index, SurfaceTexture as Frame, Texture,
     TextureView as View,
@@ -49,7 +47,7 @@ fn map_format(format: Format) -> TextureFormat {
     }
 }
 
-pub(crate) fn view(texture: &Texture) -> View {
+fn view(texture: &Texture) -> View {
     texture.create_view(&Default::default())
 }
 
@@ -239,334 +237,6 @@ impl Context {
                 entries: &entries,
             })
     }
-
-    fn create_buffer(&self, desc: BufferDesc) -> Buffer {
-        let usage = BufferUsages::COPY_DST
-            | match desc.usage {
-                Usage::Staging => BufferUsages::COPY_SRC,
-                Usage::Uniform => BufferUsages::UNIFORM,
-                Usage::Vertex => BufferUsages::VERTEX,
-                Usage::Index => BufferUsages::INDEX,
-            };
-
-        self.device.create_buffer(&BufferDescriptor {
-            label: None,
-            size: desc.size,
-            usage,
-            mapped_at_creation: false,
-        })
-    }
-
-    fn create_texture(&self, desc: TextureDesc) -> Texture {
-        let usage = match desc.usage {
-            TextureUsage::Sampled => TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            TextureUsage::Color => TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-            TextureUsage::Depth => TextureUsages::RENDER_ATTACHMENT,
-        };
-
-        self.device.create_texture(&TextureDescriptor {
-            label: None,
-            size: Extent3d {
-                width: desc.width,
-                height: desc.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: map_format(desc.format),
-            usage,
-            view_formats: &[],
-        })
-    }
-
-    fn create_shader(&self, source: &str) -> Shader {
-        self.device.create_shader_module(ShaderModuleDescriptor {
-            label: None,
-            source: ShaderSource::Wgsl(source.into()),
-        })
-    }
-
-    fn create_sampler(&self) -> Sampler {
-        self.device.create_sampler(&SamplerDescriptor {
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            ..Default::default()
-        })
-    }
-
-    fn create_pipeline(&self, desc: &PipelineDesc<Self>) -> Pipeline {
-        let mut stride = 0;
-        let attributes: Vec<_> = desc
-            .attributes
-            .iter()
-            .enumerate()
-            .map(|(index, attr)| {
-                let format = match attr {
-                    Attribute::Float => VertexFormat::Float32,
-                    Attribute::Float2 => VertexFormat::Float32x2,
-                    Attribute::Float3 => VertexFormat::Float32x3,
-                    Attribute::Float4 => VertexFormat::Float32x4,
-                };
-                let offset = stride;
-                stride += format.size();
-                VertexAttribute {
-                    format,
-                    offset,
-                    shader_location: index as u32,
-                }
-            })
-            .collect();
-
-        let group_layout = self.bind_group_layout(desc.layout);
-        let group_layouts = if desc.layout.is_empty() {
-            vec![]
-        } else {
-            vec![&group_layout]
-        };
-        let pipeline_layout = self
-            .device
-            .create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &group_layouts,
-                push_constant_ranges: &[],
-            });
-
-        self.device
-            .create_render_pipeline(&RenderPipelineDescriptor {
-                label: None,
-                layout: Some(&pipeline_layout),
-                vertex: VertexState {
-                    module: desc.vertex.native(self),
-                    entry_point: "vertex",
-                    buffers: &[VertexBufferLayout {
-                        array_stride: stride,
-                        step_mode: VertexStepMode::Vertex,
-                        attributes: &attributes,
-                    }],
-                },
-                primitive: Default::default(),
-                depth_stencil: desc.depth_test.then_some(DepthStencilState {
-                    format: TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: CompareFunction::Less,
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(FragmentState {
-                    module: desc.fragment.native(self),
-                    entry_point: "fragment",
-                    targets: &[Some(map_format(desc.color).into())],
-                }),
-                multiview: None,
-            })
-    }
-
-    fn create_bindings(
-        &self,
-        pipeline: &CorePipeline<Self>,
-        bindings: &[Binding<Self>],
-    ) -> Result<Bindings, BackendError> {
-        let views: Vec<_> = bindings
-            .iter()
-            .map(|binding| {
-                if let Binding::Texture(texture) = binding {
-                    Some(view(texture.native(self)))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let entries: Vec<_> = bindings
-            .iter()
-            .enumerate()
-            .map(|(index, binding)| {
-                Ok(BindGroupEntry {
-                    binding: index as u32,
-                    resource: match binding {
-                        Binding::Uniform(buffer) => buffer.native(self).as_entire_binding(),
-                        Binding::Texture(_) => BindingResource::TextureView(
-                            views[index]
-                                .as_ref()
-                                .ok_or_else(|| backend_error("missing binding view"))?,
-                        ),
-                        Binding::Sampler(sampler) => BindingResource::Sampler(sampler.native(self)),
-                    },
-                })
-            })
-            .collect::<Result<Vec<_>, BackendError>>()?;
-
-        Ok(self.device.create_bind_group(&BindGroupDescriptor {
-            label: None,
-            layout: &self.bind_group_layout(&pipeline.layout),
-            entries: &entries,
-        }))
-    }
-
-    fn encode_ops(&self, ops: &[Op<Self>]) -> Commands {
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-
-        for op in ops {
-            match op {
-                Op::Write(buffer, offset, data) => {
-                    let staging = self.device.create_buffer_init(&util::BufferInitDescriptor {
-                        label: None,
-                        contents: data,
-                        usage: BufferUsages::COPY_SRC,
-                    });
-                    encoder.copy_buffer_to_buffer(
-                        &staging,
-                        0,
-                        buffer.native(self),
-                        *offset,
-                        data.len() as u64,
-                    );
-                }
-                Op::Copy(src, offset, dst) => encoder.copy_buffer_to_buffer(
-                    src.native(self),
-                    *offset,
-                    dst.native(self),
-                    0,
-                    dst.desc.size,
-                ),
-                Op::Upload(src, offset, dst, pitch) => {
-                    let tex = dst.native(self);
-                    let aligned = *pitch % COPY_BYTES_PER_ROW_ALIGNMENT == 0;
-                    let rows = if aligned { 1 } else { dst.desc.height };
-
-                    for row in 0..rows {
-                        let mut copy = tex.as_image_copy();
-                        copy.origin.y = row;
-                        let mut extent = tex.size();
-                        if !aligned {
-                            extent.height = 1;
-                        }
-                        encoder.copy_buffer_to_texture(
-                            ImageCopyBuffer {
-                                buffer: src.native(self),
-                                layout: ImageDataLayout {
-                                    offset: *offset + u64::from(row) * u64::from(*pitch),
-                                    bytes_per_row: aligned.then_some(*pitch),
-                                    rows_per_image: None,
-                                },
-                            },
-                            copy,
-                            extent,
-                        );
-                    }
-                }
-                // Core validated the transition. wgpu inserts native barriers at the next
-                // matching use; no separate hardware command is exposed by this API.
-                Op::Barrier(_) => {}
-                Op::Render(pass_desc) => {
-                    let owned_color;
-                    let color_view = match &pass_desc.color {
-                        Attachment::Color(texture) => {
-                            owned_color = view(texture.native(self));
-                            &owned_color
-                        }
-                        Attachment::Surface(surface_view) => surface_view.as_ref(),
-                    };
-                    let depth_view = pass_desc
-                        .depth
-                        .as_ref()
-                        .map(|depth| view(depth.native(self)));
-                    let [r, g, b, a] = pass_desc.clear;
-
-                    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                        label: None,
-                        color_attachments: &[Some(RenderPassColorAttachment {
-                            view: color_view,
-                            resolve_target: None,
-                            ops: Operations {
-                                load: LoadOp::Clear(Color { r, g, b, a }),
-                                store: StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: depth_view.as_ref().map(|view| {
-                            RenderPassDepthStencilAttachment {
-                                view,
-                                depth_ops: Some(Operations {
-                                    load: LoadOp::Clear(1.),
-                                    store: StoreOp::Discard,
-                                }),
-                                stencil_ops: None,
-                            }
-                        }),
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-
-                    for draw in &pass_desc.draws {
-                        match draw {
-                            Draw::Pipeline(pipeline) => pass.set_pipeline(pipeline.native(self)),
-                            Draw::Resources(bindings) => {
-                                pass.set_bind_group(0, bindings.native(self), &[])
-                            }
-                            Draw::Vertices(vertices) => {
-                                pass.set_vertex_buffer(0, vertices.native(self).slice(..))
-                            }
-                            Draw::Indices(indices) => pass.set_index_buffer(
-                                indices.native(self).slice(..),
-                                IndexFormat::Uint16,
-                            ),
-                            Draw::Indexed(count) => pass.draw_indexed(0..*count, 0, 0..1),
-                        }
-                    }
-                }
-            }
-        }
-
-        encoder.finish()
-    }
-
-    fn read_pixels(&self, texture: &CoreTexture<Self>) -> Result<Vec<u8>, BackendError> {
-        if !matches!(texture.desc.format, Format::Rgba8 | Format::Rgba8Srgb) {
-            return Err(backend_error("expected RGBA8"));
-        }
-
-        let row_bytes = texture.desc.width * 4;
-        let pitch = row_bytes.div_ceil(256) * 256;
-        let readback = self.device.create_buffer(&BufferDescriptor {
-            label: None,
-            size: pitch as u64 * texture.desc.height as u64,
-            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.native(self).as_image_copy(),
-            ImageCopyBuffer {
-                buffer: &readback,
-                layout: ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(pitch),
-                    rows_per_image: None,
-                },
-            },
-            texture.native(self).size(),
-        );
-        self.queue.submit([encoder.finish()]);
-
-        let slice = readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-        self.device.poll(Maintain::Wait);
-        rx.recv().map_err(backend_error)?.map_err(backend_error)?;
-
-        let pixels = slice
-            .get_mapped_range()
-            .chunks_exact(pitch as usize)
-            .flat_map(|row| row[..row_bytes as usize].iter().copied())
-            .collect();
-        readback.unmap();
-        Ok(pixels)
-    }
 }
 
 // --- Backend trait implementation ---
@@ -582,35 +252,291 @@ impl Backend for Context {
     type Target = View;
 
     fn buffer(&self, desc: BufferDesc) -> Result<Buffer, BackendError> {
-        self.checked(|| self.create_buffer(desc))
+        self.checked(|| {
+            let usage = BufferUsages::COPY_DST
+                | match desc.usage {
+                    BufferUsage::Staging => BufferUsages::COPY_SRC,
+                    BufferUsage::Uniform => BufferUsages::UNIFORM,
+                    BufferUsage::Vertex => BufferUsages::VERTEX,
+                    BufferUsage::Index => BufferUsages::INDEX,
+                };
+            self.device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: desc.size,
+                usage,
+                mapped_at_creation: false,
+            })
+        })
     }
 
     fn texture(&self, desc: TextureDesc) -> Result<Texture, BackendError> {
-        self.checked(|| self.create_texture(desc))
+        self.checked(|| {
+            let usage = match desc.usage {
+                TextureUsage::Sampled => TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                TextureUsage::Color => TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                TextureUsage::Depth => TextureUsages::RENDER_ATTACHMENT,
+            };
+            self.device.create_texture(&TextureDescriptor {
+                label: None,
+                size: Extent3d {
+                    width: desc.width,
+                    height: desc.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: map_format(desc.format),
+                usage,
+                view_formats: &[],
+            })
+        })
     }
 
     fn shader(&self, source: &str) -> Result<Shader, BackendError> {
-        self.checked(|| self.create_shader(source))
+        self.checked(|| {
+            self.device.create_shader_module(ShaderModuleDescriptor {
+                label: None,
+                source: ShaderSource::Wgsl(source.into()),
+            })
+        })
     }
 
     fn sampler(&self) -> Result<Sampler, BackendError> {
-        self.checked(|| self.create_sampler())
+        self.checked(|| {
+            self.device.create_sampler(&SamplerDescriptor {
+                mag_filter: FilterMode::Nearest,
+                min_filter: FilterMode::Nearest,
+                ..Default::default()
+            })
+        })
     }
 
     fn bindings(
         &self,
         pipeline: &CorePipeline<Self>,
-        entries: &[Binding<Self>],
+        bindings: &[Binding<Self>],
     ) -> Result<Bindings, BackendError> {
-        self.checked(|| self.create_bindings(pipeline, entries))?
+        self.checked(|| {
+            let views: Vec<_> = bindings
+                .iter()
+                .filter_map(|binding| match binding {
+                    Binding::Texture(texture) => Some(view(texture.native(self))),
+                    _ => None,
+                })
+                .collect();
+            let mut texture_views = views.iter();
+            let entries: Vec<_> = bindings
+                .iter()
+                .enumerate()
+                .map(|(index, binding)| BindGroupEntry {
+                    binding: index as u32,
+                    resource: match binding {
+                        Binding::Uniform(buffer) => buffer.native(self).as_entire_binding(),
+                        Binding::Texture(_) => BindingResource::TextureView(
+                            texture_views.next().expect("matching texture view"),
+                        ),
+                        Binding::Sampler(sampler) => BindingResource::Sampler(sampler.native(self)),
+                    },
+                })
+                .collect();
+            self.device.create_bind_group(&BindGroupDescriptor {
+                label: None,
+                layout: &self.bind_group_layout(&pipeline.layout),
+                entries: &entries,
+            })
+        })
     }
 
     fn pipeline(&self, desc: &PipelineDesc<Self>) -> Result<Pipeline, BackendError> {
-        self.checked(|| self.create_pipeline(desc))
+        self.checked(|| {
+            let mut stride = 0;
+            let attributes: Vec<_> = desc
+                .attributes
+                .iter()
+                .enumerate()
+                .map(|(index, attr)| {
+                    let format = match attr {
+                        Attribute::Float => VertexFormat::Float32,
+                        Attribute::Float2 => VertexFormat::Float32x2,
+                        Attribute::Float3 => VertexFormat::Float32x3,
+                        Attribute::Float4 => VertexFormat::Float32x4,
+                    };
+                    let offset = stride;
+                    stride += format.size();
+                    VertexAttribute {
+                        format,
+                        offset,
+                        shader_location: index as u32,
+                    }
+                })
+                .collect();
+
+            let group_layout = self.bind_group_layout(desc.layout);
+            let group_layouts = if desc.layout.is_empty() {
+                vec![]
+            } else {
+                vec![&group_layout]
+            };
+            let pipeline_layout = self
+                .device
+                .create_pipeline_layout(&PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &group_layouts,
+                    push_constant_ranges: &[],
+                });
+
+            self.device
+                .create_render_pipeline(&RenderPipelineDescriptor {
+                    label: None,
+                    layout: Some(&pipeline_layout),
+                    vertex: VertexState {
+                        module: desc.vertex.native(self),
+                        entry_point: "vertex",
+                        buffers: &[VertexBufferLayout {
+                            array_stride: stride,
+                            step_mode: VertexStepMode::Vertex,
+                            attributes: &attributes,
+                        }],
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: desc.depth_test.then_some(DepthStencilState {
+                        format: TextureFormat::Depth32Float,
+                        depth_write_enabled: true,
+                        depth_compare: CompareFunction::Less,
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    fragment: Some(FragmentState {
+                        module: desc.fragment.native(self),
+                        entry_point: "fragment",
+                        targets: &[Some(map_format(desc.color).into())],
+                    }),
+                    multiview: None,
+                })
+        })
     }
 
     fn encode(&self, ops: &[Op<Self>]) -> Result<Commands, BackendError> {
-        self.checked(|| self.encode_ops(ops))
+        self.checked(|| {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+
+            for op in ops {
+                match op {
+                    Op::Write(buffer, offset, data) => {
+                        let staging = self.device.create_buffer_init(&util::BufferInitDescriptor {
+                            label: None,
+                            contents: data,
+                            usage: BufferUsages::COPY_SRC,
+                        });
+                        encoder.copy_buffer_to_buffer(
+                            &staging,
+                            0,
+                            buffer.native(self),
+                            *offset,
+                            data.len() as u64,
+                        );
+                    }
+                    Op::Copy(src, offset, dst) => encoder.copy_buffer_to_buffer(
+                        src.native(self),
+                        *offset,
+                        dst.native(self),
+                        0,
+                        dst.desc.size,
+                    ),
+                    Op::Upload(src, offset, dst, pitch) => {
+                        let tex = dst.native(self);
+                        let aligned = *pitch % COPY_BYTES_PER_ROW_ALIGNMENT == 0;
+                        let rows = if aligned { 1 } else { dst.desc.height };
+
+                        for row in 0..rows {
+                            let mut copy = tex.as_image_copy();
+                            copy.origin.y = row;
+                            let mut extent = tex.size();
+                            if !aligned {
+                                extent.height = 1;
+                            }
+                            encoder.copy_buffer_to_texture(
+                                ImageCopyBuffer {
+                                    buffer: src.native(self),
+                                    layout: ImageDataLayout {
+                                        offset: *offset + u64::from(row) * u64::from(*pitch),
+                                        bytes_per_row: aligned.then_some(*pitch),
+                                        rows_per_image: None,
+                                    },
+                                },
+                                copy,
+                                extent,
+                            );
+                        }
+                    }
+                    // Core validated the transition. wgpu inserts native barriers at the next
+                    // matching use; no separate hardware command is exposed by this API.
+                    Op::Barrier(_) => {}
+                    Op::Render(pass_desc) => {
+                        let owned_color;
+                        let color_view = match &pass_desc.color {
+                            Attachment::Color(texture) => {
+                                owned_color = view(texture.native(self));
+                                &owned_color
+                            }
+                            Attachment::Display(display_view) => display_view.as_ref(),
+                        };
+                        let depth_view = pass_desc
+                            .depth
+                            .as_ref()
+                            .map(|depth| view(depth.native(self)));
+                        let [r, g, b, a] = pass_desc.clear;
+
+                        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                            label: None,
+                            color_attachments: &[Some(RenderPassColorAttachment {
+                                view: color_view,
+                                resolve_target: None,
+                                ops: Operations {
+                                    load: LoadOp::Clear(Color { r, g, b, a }),
+                                    store: StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: depth_view.as_ref().map(|view| {
+                                RenderPassDepthStencilAttachment {
+                                    view,
+                                    depth_ops: Some(Operations {
+                                        load: LoadOp::Clear(1.),
+                                        store: StoreOp::Discard,
+                                    }),
+                                    stencil_ops: None,
+                                }
+                            }),
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+
+                        for draw in &pass_desc.draws {
+                            match draw {
+                                Draw::Pipeline(pipeline) => {
+                                    pass.set_pipeline(pipeline.native(self))
+                                }
+                                Draw::Resources(bindings) => {
+                                    pass.set_bind_group(0, bindings.native(self), &[])
+                                }
+                                Draw::Vertices(vertices) => {
+                                    pass.set_vertex_buffer(0, vertices.native(self).slice(..))
+                                }
+                                Draw::Indices(indices) => pass.set_index_buffer(
+                                    indices.native(self).slice(..),
+                                    IndexFormat::Uint16,
+                                ),
+                                Draw::Indexed(count) => pass.draw_indexed(0..*count, 0, 0..1),
+                            }
+                        }
+                    }
+                }
+            }
+
+            encoder.finish()
+        })
     }
 
     fn submit(
@@ -643,6 +569,49 @@ impl Backend for Context {
         if dep.id != texture.id() || dep.to != Access::Read {
             return Err(backend_error("invalid readback"));
         }
-        self.checked(|| self.read_pixels(texture))?
+        if !matches!(texture.desc.format, Format::Rgba8 | Format::Rgba8Srgb) {
+            return Err(backend_error("expected RGBA8"));
+        }
+        self.checked(|| {
+            let row_bytes = texture.desc.width * 4;
+            let pitch = row_bytes.div_ceil(256) * 256;
+            let readback = self.device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: pitch as u64 * texture.desc.height as u64,
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                texture.native(self).as_image_copy(),
+                ImageCopyBuffer {
+                    buffer: &readback,
+                    layout: ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(pitch),
+                        rows_per_image: None,
+                    },
+                },
+                texture.native(self).size(),
+            );
+            self.queue.submit([encoder.finish()]);
+
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            self.device.poll(Maintain::Wait);
+            rx.recv().map_err(backend_error)?.map_err(backend_error)?;
+
+            let pixels = slice
+                .get_mapped_range()
+                .chunks_exact(pitch as usize)
+                .flat_map(|row| row[..row_bytes as usize].iter().copied())
+                .collect();
+            readback.unmap();
+            Ok(pixels)
+        })?
     }
 }

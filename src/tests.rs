@@ -1,21 +1,14 @@
 use crate::{
     backend::DisplayError,
-    headless::{
-        command::{CommandEncoder, CommandError, PassError, RenderDesc},
-        device::{
-            Attribute, Binding, Buffer, BufferDesc, Device as D, DeviceError, Format, Pipeline,
-            PipelineDesc, Slot, Texture, TextureDesc, TextureUsage, Usage,
-        },
-        queue::Queue as Q,
-        read_rgba,
-        resource::{Access, RecordingError, StateError},
-        submit::{submit, SubmitError},
-        write_buffer, ReadbackError, WriteError,
+    command::{CommandEncoder, CommandError, PassError, RecordingError, RenderDesc},
+    device::{
+        Attribute, Binding, Buffer, BufferDesc, BufferUsage, Device as D, DeviceError, Format,
+        Pipeline, PipelineDesc, Slot, Texture, TextureDesc, TextureUsage,
     },
     presentation::{
-        present, CloseError, FrameCommandBuffer, FrameEncoder, FrameRenderDesc, LeaseError,
-        PresentError, Presenter as P, SurfaceError,
+        present, AcquireError, CloseError, Frame, LeaseError, PresentError, Presenter as P,
     },
+    queue::{Access, AccessError, Completion, Queue as Q, ReadbackError, SubmitError, WriteError},
     validation::{Validator, Window},
 };
 use std::rc::Rc;
@@ -31,7 +24,7 @@ fn model() -> (Device, Queue, Rc<Validator>) {
     (d, q, b)
 }
 
-fn buf(d: &Device, usage: Usage) -> Buffer<Validator> {
+fn buf(d: &Device, usage: BufferUsage) -> Buffer<Validator> {
     d.create_buffer(BufferDesc { size: 64, usage }).unwrap()
 }
 
@@ -62,22 +55,28 @@ fn pipeline(d: &Device, l: &[Slot]) -> Pipeline<Validator> {
     .unwrap()
 }
 
-fn render<'a>(color: &'a Texture<Validator>) -> RenderDesc<'a, Validator> {
+fn render(color: &Texture<Validator>) -> RenderDesc<'_, 'static, Validator> {
     RenderDesc {
-        color,
+        color: color.into(),
         depth: None,
         clear: [0.; 4],
     }
 }
 
-fn frame(d: &Device, s: &mut Presenter) -> TestResult<FrameCommandBuffer<Validator>> {
-    let mut e = FrameEncoder::new(d, s.acquire()?);
-    e.begin_render(FrameRenderDesc {
-        depth: None,
-        clear: [0.; 4],
-    })?
-    .end();
-    Ok(e.finish()?)
+fn present_clear(
+    q: &mut Queue,
+    s: &mut Presenter,
+    frame: Frame<Validator>,
+) -> Result<Completion, PresentError> {
+    present(q, s, frame, |e, color| {
+        e.begin_render(RenderDesc {
+            color,
+            depth: None,
+            clear: [0.; 4],
+        })?
+        .end();
+        Ok(())
+    })
 }
 
 fn window(d: &Device) -> (Presenter, Rc<Window>) {
@@ -93,11 +92,11 @@ fn foreign_device() {
     let (d, mut q, _) = model();
     let (other, _, _) = model();
     assert!(matches!(
-        submit(&mut q, CommandEncoder::new(&other).finish().unwrap()),
+        q.submit(CommandEncoder::new(&other).finish().unwrap()),
         Err(SubmitError::ForeignDevice)
     ));
     assert!(matches!(
-        write_buffer(&mut q, &buf(&other, Usage::Uniform), 0, &[0; 64]),
+        q.write_buffer(&buf(&other, BufferUsage::Uniform), 0, &[0; 64]),
         Err(WriteError::Command(CommandError::ForeignDevice))
     ));
     assert!(matches!(
@@ -111,24 +110,24 @@ fn invalid_memory_and_range() {
     let (d, mut q, _) = model();
     assert!(matches!(
         d.create_buffer(BufferDesc {
-            usage: Usage::Index,
+            usage: BufferUsage::Index,
             size: 63,
         }),
         Err(DeviceError::InvalidBufferSize)
     ));
-    let b = buf(&d, Usage::Uniform);
+    let b = buf(&d, BufferUsage::Uniform);
     assert_eq!(
-        write_buffer(&mut q, &b, 4, &[0; 4]).err(),
-        Some(WriteError::Submit(SubmitError::State(
-            StateError::UninitializedPartialWrite
+        q.write_buffer(&b, 4, &[0; 4]).err(),
+        Some(WriteError::Submit(SubmitError::Access(
+            AccessError::UninitializedPartialWrite
         )))
     );
-    write_buffer(&mut q, &b, 0, &[0; 64]).unwrap();
+    q.write_buffer(&b, 0, &[0; 64]).unwrap();
     assert_eq!(
-        write_buffer(&mut q, &b, u64::MAX, &[1; 4]).err(),
+        q.write_buffer(&b, u64::MAX, &[1; 4]).err(),
         Some(WriteError::Command(CommandError::InvalidWriteRange))
     );
-    assert!(write_buffer(&mut q, &b, 60, &[0; 4]).is_ok());
+    assert!(q.write_buffer(&b, 60, &[0; 4]).is_ok());
 }
 
 #[test]
@@ -141,17 +140,17 @@ fn layout_and_draw_validation() -> TestResult<()> {
         Err(DeviceError::BindingCountMismatch)
     ));
     assert!(matches!(
-        d.create_bindings(&p, vec![Binding::Uniform(buf(&d, Usage::Index))]),
+        d.create_bindings(&p, vec![Binding::Uniform(buf(&d, BufferUsage::Index))]),
         Err(DeviceError::InvalidUniformBinding)
     ));
     assert!(matches!(
         d.create_bindings(
             &pipeline(&d, &[Slot::Uniform(80)]),
-            vec![Binding::Uniform(buf(&d, Usage::Uniform))]
+            vec![Binding::Uniform(buf(&d, BufferUsage::Uniform))]
         ),
         Err(DeviceError::InvalidUniformBinding)
     ));
-    let b = d.create_bindings(&p, vec![Binding::Uniform(buf(&d, Usage::Uniform))])?;
+    let b = d.create_bindings(&p, vec![Binding::Uniform(buf(&d, BufferUsage::Uniform))])?;
     let target = tex(&d, TextureUsage::Color);
     let mut e = CommandEncoder::new(&d);
     let mut pass = e.begin_render(render(&target))?;
@@ -174,12 +173,12 @@ fn layout_and_draw_validation() -> TestResult<()> {
         pass.draw_indexed(3),
         Err(CommandError::Pass(PassError::VerticesTooShort))
     );
-    pass.bind_vertex_buffer(&buf(&d, Usage::Vertex))?;
+    pass.bind_vertex_buffer(&buf(&d, BufferUsage::Vertex))?;
     assert_eq!(
         pass.draw_indexed(3),
         Err(CommandError::Pass(PassError::IndicesTooShort))
     );
-    pass.bind_index_buffer(&buf(&d, Usage::Index))?;
+    pass.bind_index_buffer(&buf(&d, BufferUsage::Index))?;
     assert_eq!(
         pass.draw_indexed(33),
         Err(CommandError::Pass(PassError::IndicesTooShort))
@@ -207,8 +206,8 @@ fn invalid_pass() {
 #[test]
 fn transfer_protocol() -> TestResult<()> {
     let (d, mut q, b) = model();
-    let src = buf(&d, Usage::Staging);
-    let v = buf(&d, Usage::Vertex);
+    let src = buf(&d, BufferUsage::Staging);
+    let v = buf(&d, BufferUsage::Vertex);
     let t = tex(&d, TextureUsage::Sampled);
     let mut e = CommandEncoder::new(&d);
     e.copy_buffer(&src, 0, &v)?;
@@ -225,27 +224,27 @@ fn transfer_protocol() -> TestResult<()> {
     e.barrier(&v)?;
     e.copy_to_texture(&src, 0, &t, 16)?;
     e.transition(&t)?;
-    assert!(submit(&mut q, e.finish()?).is_err());
+    assert!(q.submit(e.finish()?).is_err());
     assert_eq!(b.barriers.get(), 2);
-    write_buffer(&mut q, &src, 0, &[0; 64])?;
+    q.write_buffer(&src, 0, &[0; 64])?;
     let mut e = CommandEncoder::new(&d);
     e.copy_buffer(&src, 0, &v)?;
     e.barrier(&v)?;
-    submit(&mut q, e.finish()?)?;
-    assert!(v.inner.initialized());
+    q.submit(e.finish()?)?;
+    assert!(q.access(&v.inner).is_initialized());
     Ok(())
 }
 
 #[test]
 fn failed_submit_does_not_publish() -> TestResult<()> {
     let (d, mut q, b) = model();
-    let src = buf(&d, Usage::Staging);
+    let src = buf(&d, BufferUsage::Staging);
     b.reject.set(true);
     assert!(matches!(
-        write_buffer(&mut q, &src, 0, &[0; 64]),
+        q.write_buffer(&src, 0, &[0; 64]),
         Err(WriteError::Submit(SubmitError::Backend(_)))
     ));
-    assert!(!src.inner.initialized());
+    assert!(!q.access(&src.inner).is_initialized());
     assert_eq!(q.pending(), 0);
     Ok(())
 }
@@ -253,9 +252,9 @@ fn failed_submit_does_not_publish() -> TestResult<()> {
 #[test]
 fn ownership_survives_wait_failure() -> TestResult<()> {
     let (d, mut q, b) = model();
-    let src = buf(&d, Usage::Staging);
+    let src = buf(&d, BufferUsage::Staging);
     let weak = src.raw_weak();
-    drop(write_buffer(&mut q, &src, 0, &[0; 64])?);
+    drop(q.write_buffer(&src, 0, &[0; 64])?);
     drop(src);
     q.collect()?;
     assert!(weak.upgrade().is_some());
@@ -270,17 +269,17 @@ fn ownership_survives_wait_failure() -> TestResult<()> {
 
 #[test]
 fn frame_abandon_and_close() -> TestResult<()> {
-    let (d, mut q, mut s) = Device::validation();
-    let c = frame(&d, &mut s)?;
+    let (_, mut q, mut s) = Device::validation();
+    let f = s.acquire()?;
     assert!(matches!(
         s.acquire(),
-        Err(SurfaceError::Lease(LeaseError::Busy))
+        Err(AcquireError::Lease(LeaseError::Busy))
     ));
     assert_eq!(s.close(), Err(CloseError::Lease(LeaseError::Busy)));
-    drop(c);
+    drop(f);
     drop(s.acquire()?);
-    let c = frame(&d, &mut s)?;
-    let done = present(&mut q, &mut s, c)?;
+    let f = s.acquire()?;
+    let done = present_clear(&mut q, &mut s, f)?;
     assert!(!done.is_complete()?);
     done.wait()?;
     q.collect()?;
@@ -289,7 +288,7 @@ fn frame_abandon_and_close() -> TestResult<()> {
     s.close()?;
     assert!(matches!(
         s.acquire(),
-        Err(SurfaceError::Lease(LeaseError::Closed))
+        Err(AcquireError::Lease(LeaseError::Closed))
     ));
     Ok(())
 }
@@ -299,23 +298,23 @@ fn failure_before_and_after_acceptance() -> TestResult<()> {
     let (d, mut q, b) = model();
     let (mut s, w) = window(&d);
     b.reject.set(true);
-    let c = frame(&d, &mut s)?;
-    assert!(present(&mut q, &mut s, c).is_err());
+    let f = s.acquire()?;
+    assert!(present_clear(&mut q, &mut s, f).is_err());
     assert_eq!(q.pending(), 0);
     assert_eq!(w.returned.get(), 1);
     b.reject.set(false);
     w.fail.set(true);
-    let c = frame(&d, &mut s)?;
+    let f = s.acquire()?;
     assert!(matches!(
-        present(&mut q, &mut s, c),
+        present_clear(&mut q, &mut s, f),
         Err(PresentError::Display { .. })
     ));
     assert_eq!(q.pending(), 1);
     q.drain()?;
     assert_eq!(w.returned.get(), 2);
     w.fail.set(false);
-    let c = frame(&d, &mut s)?;
-    present(&mut q, &mut s, c)?.wait()?;
+    let f = s.acquire()?;
+    present_clear(&mut q, &mut s, f)?.wait()?;
     assert_eq!(w.presented.get(), 1);
     assert_eq!(w.returned.get(), 3);
     Ok(())
@@ -327,18 +326,18 @@ fn binding_without_draw_is_not_a_read() -> TestResult<()> {
     let target = tex(&d, TextureUsage::Color);
     let mut e = CommandEncoder::new(&d);
     let mut pass = e.begin_render(render(&target))?;
-    pass.bind_vertex_buffer(&buf(&d, Usage::Vertex))?;
-    pass.bind_index_buffer(&buf(&d, Usage::Index))?;
+    pass.bind_vertex_buffer(&buf(&d, BufferUsage::Vertex))?;
+    pass.bind_index_buffer(&buf(&d, BufferUsage::Index))?;
     pass.end();
-    submit(&mut q, e.finish()?)?.wait()?;
+    q.submit(e.finish()?)?.wait()?;
     Ok(())
 }
 
 #[test]
 fn waiting_later_retires_prefix() -> TestResult<()> {
     let (d, mut q, _) = model();
-    let a = submit(&mut q, CommandEncoder::new(&d).finish()?)?;
-    let b = submit(&mut q, CommandEncoder::new(&d).finish()?)?;
+    let a = q.submit(CommandEncoder::new(&d).finish()?)?;
+    let b = q.submit(CommandEncoder::new(&d).finish()?)?;
     b.wait()?;
     assert!(a.is_complete()?);
     q.collect()?;
@@ -349,9 +348,9 @@ fn waiting_later_retires_prefix() -> TestResult<()> {
 #[test]
 fn failed_drop_retains_until_retry() -> TestResult<()> {
     let (d, mut q, b) = model();
-    let src = buf(&d, Usage::Uniform);
+    let src = buf(&d, BufferUsage::Uniform);
     let weak = src.raw_weak();
-    let done = write_buffer(&mut q, &src, 0, &[1; 64])?;
+    let done = q.write_buffer(&src, 0, &[1; 64])?;
     drop(src);
     b.wait_error.set(true);
     drop(q);
@@ -365,9 +364,9 @@ fn failed_drop_retains_until_retry() -> TestResult<()> {
 
 #[test]
 fn close_blocks_inflight_frame() -> TestResult<()> {
-    let (d, mut q, mut s) = Device::validation();
-    let c = frame(&d, &mut s)?;
-    let done = present(&mut q, &mut s, c)?;
+    let (_, mut q, mut s) = Device::validation();
+    let f = s.acquire()?;
+    let done = present_clear(&mut q, &mut s, f)?;
     assert_eq!(s.close(), Err(CloseError::Lease(LeaseError::Busy)));
     done.wait()?;
     Ok(s.close()?)
@@ -376,9 +375,9 @@ fn close_blocks_inflight_frame() -> TestResult<()> {
 #[test]
 fn last_observer_transfers_to_backend() -> TestResult<()> {
     let (d, mut q, b) = model();
-    let src = buf(&d, Usage::Uniform);
+    let src = buf(&d, BufferUsage::Uniform);
     let weak = src.raw_weak();
-    drop(write_buffer(&mut q, &src, 0, &[0; 64])?);
+    drop(q.write_buffer(&src, 0, &[0; 64])?);
     drop(src);
     b.wait_error.set(true);
     drop(q);
@@ -390,27 +389,29 @@ fn last_observer_transfers_to_backend() -> TestResult<()> {
 #[test]
 fn overwritten_bindings_and_access_plan() -> TestResult<()> {
     let (d, mut q, b) = model();
-    let src = buf(&d, Usage::Staging);
-    let v = buf(&d, Usage::Vertex);
-    let i = buf(&d, Usage::Index);
-    let u = buf(&d, Usage::Uniform);
+    let src = buf(&d, BufferUsage::Staging);
+    let v = buf(&d, BufferUsage::Vertex);
+    let i = buf(&d, BufferUsage::Index);
+    let u = buf(&d, BufferUsage::Uniform);
     let p = pipeline(&d, &[Slot::Uniform(16)]);
     let group = d.create_bindings(&p, vec![Binding::Uniform(u.clone())])?;
     let t = tex(&d, TextureUsage::Color);
     let mut e = CommandEncoder::new(&d);
     let mut pass = e.begin_render(render(&t))?;
     pass.bind_pipeline(&p)?;
-    pass.bind_resources(&d.create_bindings(&p, vec![Binding::Uniform(buf(&d, Usage::Uniform))])?)?;
-    pass.bind_vertex_buffer(&buf(&d, Usage::Vertex))?;
-    pass.bind_index_buffer(&buf(&d, Usage::Index))?;
+    pass.bind_resources(
+        &d.create_bindings(&p, vec![Binding::Uniform(buf(&d, BufferUsage::Uniform))])?,
+    )?;
+    pass.bind_vertex_buffer(&buf(&d, BufferUsage::Vertex))?;
+    pass.bind_index_buffer(&buf(&d, BufferUsage::Index))?;
     pass.bind_resources(&group)?;
     pass.bind_vertex_buffer(&v)?;
     pass.bind_index_buffer(&i)?;
     pass.draw_indexed(3)?;
     pass.end();
     let draw = e.finish()?;
-    write_buffer(&mut q, &src, 0, &[0; 64])?;
-    write_buffer(&mut q, &u, 0, &[1; 64])?;
+    q.write_buffer(&src, 0, &[0; 64])?;
+    q.write_buffer(&u, 0, &[1; 64])?;
     let mut upload = CommandEncoder::new(&d);
     upload.copy_buffer(&src, 0, &v)?;
     upload.copy_buffer(&src, 0, &i)?;
@@ -418,13 +419,13 @@ fn overwritten_bindings_and_access_plan() -> TestResult<()> {
     upload.begin_render(render(&dummy))?.end();
     upload.barrier(&v)?;
     upload.barrier(&i)?;
-    submit(&mut q, upload.finish()?)?;
+    q.submit(upload.finish()?)?;
     assert!(b
         .trace
         .borrow()
         .iter()
         .any(|x| x.id == src.id() && x.from == Access::Written && x.to == Access::Read));
-    submit(&mut q, draw)?.wait()?;
+    q.submit(draw)?.wait()?;
     let plan = b.trace.borrow();
     assert_eq!(plan.len(), 4);
     assert!(plan
@@ -437,8 +438,8 @@ fn overwritten_bindings_and_access_plan() -> TestResult<()> {
 fn frame_transitions_and_rejection() -> TestResult<()> {
     let (d, mut q, b) = model();
     let (mut s, _) = window(&d);
-    let c = frame(&d, &mut s)?;
-    let done = present(&mut q, &mut s, c)?;
+    let f = s.acquire()?;
+    let done = present_clear(&mut q, &mut s, f)?;
     let plan = b.trace.borrow();
     assert_eq!(plan.len(), 2);
     assert_eq!(plan[0].from, Access::Empty);
@@ -450,12 +451,12 @@ fn frame_transitions_and_rejection() -> TestResult<()> {
 }
 
 #[test]
-fn dropping_surface_retains_display_through_completion() -> TestResult<()> {
+fn dropping_presenter_retains_display_through_completion() -> TestResult<()> {
     let (d, mut q, _) = model();
     let (mut s, w) = window(&d);
     let weak = Rc::downgrade(&w);
-    let f = frame(&d, &mut s)?;
-    let c = present(&mut q, &mut s, f)?;
+    let f = s.acquire()?;
+    let c = present_clear(&mut q, &mut s, f)?;
     drop(w);
     drop(s);
     assert!(weak.upgrade().is_some());
@@ -468,53 +469,48 @@ fn dropping_surface_retains_display_through_completion() -> TestResult<()> {
 fn display_can_defer_close_after_gpu_completion() -> TestResult<()> {
     let (d, mut q, _) = model();
     let (mut s, w) = window(&d);
-    let c = frame(&d, &mut s)?;
-    present(&mut q, &mut s, c)?.wait()?;
+    let f = s.acquire()?;
+    present_clear(&mut q, &mut s, f)?.wait()?;
     w.display_busy.set(true);
     assert_eq!(s.close(), Err(CloseError::Display(DisplayError::Busy)));
     w.display_busy.set(false);
     s.close()?;
     assert!(matches!(
         s.acquire(),
-        Err(SurfaceError::Lease(LeaseError::Closed))
+        Err(AcquireError::Lease(LeaseError::Closed))
     ));
     Ok(())
 }
 
 #[test]
-fn s0_upload_without_draw() -> TestResult<()> {
+fn upload_without_draw() -> TestResult<()> {
     let (d, mut q, _) = model();
-    let src = buf(&d, Usage::Staging);
+    let src = buf(&d, BufferUsage::Staging);
     let t = tex(&d, TextureUsage::Sampled);
     let mut e = CommandEncoder::new(&d);
     e.copy_to_texture(&src, 0, &t, 16)?;
     e.transition(&t)?;
     let c = e.finish()?;
-    assert!(!t.inner.initialized());
-    assert_eq!(t.inner.last(), Access::Empty);
-    write_buffer(&mut q, &src, 0, &[1; 64])?;
-    let done = submit(&mut q, c)?;
+    assert!(!q.access(&t.inner).is_initialized());
+    assert_eq!(q.access(&t.inner), Access::Empty);
+    q.write_buffer(&src, 0, &[1; 64])?;
+    let done = q.submit(c)?;
     assert!(!done.is_complete()?);
-    assert!(t.inner.initialized());
-    assert_eq!(t.inner.last(), Access::Read);
-    assert_eq!(src.inner.last(), Access::Read);
+    assert!(q.access(&t.inner).is_initialized());
+    assert_eq!(q.access(&t.inner), Access::Read);
+    assert_eq!(q.access(&src.inner), Access::Read);
     done.wait()?;
     assert_eq!(q.pending(), 0);
     Ok(())
 }
 
 #[test]
-fn s0_present_error() -> TestResult<()> {
+fn present_display_error_keeps_inflight_until_wait() -> TestResult<()> {
     let (d, mut q, _) = model();
     let (mut s, w) = window(&d);
-    let mut e = FrameEncoder::new(&d, s.acquire()?);
-    e.begin_render(FrameRenderDesc {
-        depth: None,
-        clear: [0.; 4],
-    })?
-    .end();
+    let f = s.acquire()?;
     w.fail.set(true);
-    match present(&mut q, &mut s, e.finish()?) {
+    match present_clear(&mut q, &mut s, f) {
         Err(PresentError::Display { done, .. }) => {
             assert_eq!(w.presented.get(), 0);
             assert_eq!(q.pending(), 1);
@@ -529,7 +525,7 @@ fn s0_present_error() -> TestResult<()> {
 }
 
 #[test]
-fn s0_same_texture_two_submissions() -> TestResult<()> {
+fn same_texture_two_submissions() -> TestResult<()> {
     let (d, mut q, _) = model();
     let t = tex(&d, TextureUsage::Color);
     let weak = t.raw_weak();
@@ -538,8 +534,8 @@ fn s0_same_texture_two_submissions() -> TestResult<()> {
         e.begin_render(render(&t))?.end();
         Ok(e.finish()?)
     };
-    let a = submit(&mut q, record()?)?;
-    let b = submit(&mut q, record()?)?;
+    let a = q.submit(record()?)?;
+    let b = q.submit(record()?)?;
     drop(t);
     assert_eq!(q.pending(), 2);
     a.wait()?;
@@ -551,11 +547,11 @@ fn s0_same_texture_two_submissions() -> TestResult<()> {
 }
 
 #[test]
-fn s0_display_busy_after_wait() -> TestResult<()> {
+fn display_busy_after_wait() -> TestResult<()> {
     let (d, mut q, _) = model();
     let (mut s, w) = window(&d);
-    let c = frame(&d, &mut s)?;
-    present(&mut q, &mut s, c)?.wait()?;
+    let f = s.acquire()?;
+    present_clear(&mut q, &mut s, f)?.wait()?;
     w.display_busy.set(true);
     assert_eq!(s.close(), Err(CloseError::Display(DisplayError::Busy)));
     drop(s.acquire()?);
@@ -566,8 +562,8 @@ fn s0_display_busy_after_wait() -> TestResult<()> {
 #[test]
 fn two_encoders_share_identity_but_not_uploads() -> TestResult<()> {
     let (d, mut q, validator) = model();
-    let src = buf(&d, Usage::Staging);
-    write_buffer(&mut q, &src, 0, &[1; 64])?;
+    let src = buf(&d, BufferUsage::Staging);
+    q.write_buffer(&src, 0, &[1; 64])?;
     let t = tex(&d, TextureUsage::Sampled);
     let alias = t.clone();
     let other = tex(&d, TextureUsage::Sampled);
@@ -584,8 +580,8 @@ fn two_encoders_share_identity_but_not_uploads() -> TestResult<()> {
     );
     b.copy_to_texture(&src, 0, &alias, 16)?;
     b.transition(&t)?;
-    submit(&mut q, b.finish()?)?;
-    assert_eq!(t.inner.last(), Access::Read);
+    q.submit(b.finish()?)?;
+    assert_eq!(q.access(&t.inner), Access::Read);
     assert_eq!(
         a.copy_to_texture(&src, 0, &alias, 16),
         Err(CommandError::Recording(
@@ -593,7 +589,7 @@ fn two_encoders_share_identity_but_not_uploads() -> TestResult<()> {
         ))
     );
     a.transition(&alias)?;
-    submit(&mut q, a.finish()?)?;
+    q.submit(a.finish()?)?;
     let accesses: Vec<_> = validator
         .trace
         .borrow()
@@ -617,13 +613,13 @@ fn readback_failure_keeps_published_state() -> TestResult<()> {
     let color = tex(&d, TextureUsage::Color);
     let mut e = CommandEncoder::new(&d);
     e.begin_render(render(&color))?.end();
-    submit(&mut q, e.finish()?)?;
+    q.submit(e.finish()?)?;
     assert!(matches!(
-        read_rgba(&mut q, &color),
+        q.read_rgba(&color),
         Err(ReadbackError::Backend(_))
     ));
     assert_eq!(q.pending(), 0);
-    assert_eq!(color.inner.last(), Access::Written);
+    assert_eq!(q.access(&color.inner), Access::Written);
     Ok(())
 }
 
@@ -632,9 +628,9 @@ fn readback_uninitialized_texture_returns_state_error() -> TestResult<()> {
     let (d, mut q, _) = model();
     let color = tex(&d, TextureUsage::Color);
     assert_eq!(
-        read_rgba(&mut q, &color).err(),
-        Some(ReadbackError::State(StateError::ReadBeforeWrite))
+        q.read_rgba(&color).err(),
+        Some(ReadbackError::Access(AccessError::ReadBeforeWrite))
     );
-    assert_eq!(color.inner.last(), Access::Empty);
+    assert_eq!(q.access(&color.inner), Access::Empty);
     Ok(())
 }

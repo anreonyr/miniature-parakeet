@@ -28,17 +28,20 @@ cargo test --locked --all-targets -- --include-ignored --test-threads=1
 
 ```rust
 use gpu::*;
-let (device, mut queue, mut surface) = Device::validation();
-let mut encoder = FrameEncoder::new(&device, surface.acquire()?);
-encoder.begin_render(FrameRenderDesc {
-    depth: None,
-    clear: [0.1, 0.2, 0.3, 1.0],
-})?.end();
-let done = present(&mut queue, &mut surface, encoder.finish()?)?;
-assert_eq!(surface.close(), Err(CloseError::Lease(LeaseError::Busy)));
+let (device, mut queue, mut presenter) = Device::validation();
+let frame = presenter.acquire()?;
+let done = present(&mut queue, &mut presenter, frame, |encoder, color| {
+    encoder.begin_render(RenderDesc {
+        color,
+        depth: None,
+        clear: [0.1, 0.2, 0.3, 1.0],
+    })?.end();
+    Ok(())
+})?;
+assert_eq!(presenter.close(), Err(CloseError::Lease(LeaseError::Busy)));
 done.wait()?;
 assert_eq!(queue.pending(), 0);
-surface.close()?;
+presenter.close()?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 

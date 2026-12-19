@@ -1,16 +1,16 @@
 //! RAII lease owner and acquired frame handle.
-use super::{
-    lease::{Lease, LeaseError, SurfaceEvent},
-    CloseError, SurfaceError,
-};
+mod lease;
+
+use super::{AcquireError, CloseError};
 use crate::{
     backend::{Backend, Display, DisplayError, Image},
-    headless::{
-        command::ExternalTarget,
-        device::{Device, Format, Texture},
-        resource::{Keep, Resource},
-    },
+    command::ColorTarget,
+    device::{Device, Format},
+    queue::TimelineError,
+    resource::{Keep, Resource},
 };
+pub use lease::LeaseError;
+use lease::{Lease, LeaseEvent};
 use std::{cell::Cell, rc::Rc};
 
 /// Shared lease owner allowing `Loan::drop` to release after `Frame` drops its image.
@@ -27,30 +27,27 @@ impl<B: Backend> Owner<B> {
         })
     }
 
-    pub(super) fn acquire(&self) -> Result<(B::Target, Box<dyn Image>), SurfaceError> {
-        let next = self.lease.get().successor(SurfaceEvent::Acquire)?;
+    pub(super) fn acquire(&self) -> Result<(B::Target, Box<dyn Image>), AcquireError> {
+        let next = self.lease.get().successor(LeaseEvent::Acquire)?;
         let acquired = self.display.acquire()?;
         self.lease.set(next);
         Ok(acquired)
     }
 
-    pub(super) fn is_closed(&self) -> bool {
-        self.lease.get().is_closed()
-    }
-
-    pub(super) fn check_close(&self, gpu_done: bool) -> Result<(), LeaseError> {
-        let _ = self
-            .lease
-            .get()
-            .successor(SurfaceEvent::Close { gpu_done })?;
-        Ok(())
-    }
-
-    pub(super) fn close(&self, gpu_done: bool) -> Result<(), CloseError> {
-        let next = self
-            .lease
-            .get()
-            .successor(SurfaceEvent::Close { gpu_done })?;
+    pub(super) fn close(
+        &self,
+        gpu_done: impl FnOnce() -> Result<bool, TimelineError>,
+    ) -> Result<(), CloseError> {
+        let lease = self.lease.get();
+        if lease.is_closed() {
+            return Ok(());
+        }
+        if lease == Lease::Acquired {
+            return Err(LeaseError::Busy.into());
+        }
+        let next = lease.successor(LeaseEvent::Close {
+            gpu_done: gpu_done()?,
+        })?;
         self.display.close()?;
         self.lease.set(next);
         Ok(())
@@ -64,13 +61,13 @@ struct Loan<B: Backend> {
 
 impl<B: Backend> Drop for Loan<B> {
     fn drop(&mut self) {
-        if let Ok(next) = self.owner.lease.get().successor(SurfaceEvent::Release) {
+        if let Ok(next) = self.owner.lease.get().successor(LeaseEvent::Release) {
             self.owner.lease.set(next);
         }
     }
 }
 
-/// Unique acquisition. Moving it into a `FrameEncoder` transfers return responsibility.
+/// Unique acquisition. Moving it into `present` transfers return responsibility.
 /// Field order matters: `image` must drop before `loan` releases `Lease`.
 pub struct Frame<B: Backend> {
     image: Option<Box<dyn Image>>,
@@ -91,7 +88,7 @@ impl<B: Backend> Frame<B> {
         size: (u32, u32),
     ) -> Self {
         let raw = Rc::new(raw);
-        let target = Resource::create(device.token(), raw.clone());
+        let target = Resource::new(device.token(), raw.clone());
         Self {
             image: Some(image),
             loan: Loan {
@@ -112,19 +109,13 @@ impl<B: Backend> Frame<B> {
         self.loan.owner.display.clone()
     }
 
-    pub(super) fn external_target<'a>(
-        &'a self,
-        depth: Option<&'a Texture<B>>,
-        clear: [f64; 4],
-    ) -> ExternalTarget<'a, B> {
-        ExternalTarget {
-            resource: &self.target,
-            native: self.native.clone(),
-            format: self.format,
-            size: self.size,
-            depth,
-            clear,
-        }
+    pub(super) fn color_target(&self) -> ColorTarget<'_, B> {
+        ColorTarget::display(
+            self.target.clone(),
+            self.native.clone(),
+            self.format,
+            self.size,
+        )
     }
 
     pub(super) fn target(&self) -> &Resource {
@@ -174,7 +165,7 @@ mod tests {
         let owner = Owner::new(Box::new(StubDisplay));
         owner.lease.set(Lease::Acquired);
         let device_token = Rc::new(());
-        let target = Resource::create(&device_token, Rc::new(()));
+        let target = Resource::new(&device_token, Rc::new(()));
         let frame = Frame {
             image: Some(Box::new(CheckImage {
                 owner: owner.clone(),

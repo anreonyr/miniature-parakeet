@@ -1,20 +1,16 @@
+//! Shared completion timeline encapsulating `Window`, pending fences, and `Completion`.
 #[cfg(test)]
 mod tests;
 mod window;
 
 use crate::{
-    backend::{Backend, BackendError, Fence},
-    headless::{
-        device::Device,
-        resource::{Keep, Resource},
-    },
+    backend::{BackendError, Fence},
+    resource::{Keep, Resource},
 };
 use std::{cell::RefCell, collections::VecDeque, fmt, rc::Rc};
 use thiserror::Error;
-use window::Lookup;
-pub(crate) use window::PendingSubmit;
-use window::Window;
 pub use window::WindowError;
+use window::{Lookup, Window};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TimelineError {
@@ -50,13 +46,12 @@ struct TimelineState {
     pending: VecDeque<Submission>,
 }
 
-/// Shared completion timeline observed by both `Queue` and `Completion` handles.
 #[derive(Default)]
-struct Timeline {
+struct Shared {
     state: RefCell<TimelineState>,
 }
 
-impl Timeline {
+impl Shared {
     fn window(&self) -> Window {
         self.state.borrow().window
     }
@@ -86,11 +81,11 @@ impl Timeline {
     }
 }
 
-impl Drop for Timeline {
+impl Drop for Shared {
     fn drop(&mut self) {
-        for s in self.state.get_mut().pending.drain(..) {
-            if s.fence.wait().is_err() {
-                s.fence.retire(s.storage);
+        for submission in self.state.get_mut().pending.drain(..) {
+            if submission.fence.wait().is_err() {
+                submission.fence.retire(submission.storage);
             }
         }
     }
@@ -98,7 +93,7 @@ impl Drop for Timeline {
 
 #[derive(Clone)]
 pub struct Completion {
-    timeline: Rc<Timeline>,
+    shared: Rc<Shared>,
     serial: u64,
 }
 
@@ -112,78 +107,50 @@ impl fmt::Debug for Completion {
 
 impl Completion {
     pub fn wait(&self) -> Result<(), TimelineError> {
-        self.timeline.observe(self.serial, true).map(|_| ())
+        self.shared.observe(self.serial, true).map(|_| ())
     }
 
     pub fn is_complete(&self) -> Result<bool, TimelineError> {
-        self.timeline.observe(self.serial, false)
+        self.shared.observe(self.serial, false)
     }
 }
 
-pub struct Queue<B: Backend> {
-    device: Device<B>,
-    timeline: Rc<Timeline>,
-}
+#[derive(Clone, Default)]
+pub(super) struct Timeline(Rc<Shared>);
 
-impl<B: Backend> Queue<B> {
-    pub(crate) fn new(device: Device<B>) -> Self {
-        Self {
-            device,
-            timeline: Default::default(),
-        }
+impl Timeline {
+    pub(super) fn next_serial(&self) -> Result<u64, WindowError> {
+        self.0.window().next_serial()
     }
 
-    pub(crate) fn device(&self) -> &Device<B> {
-        &self.device
-    }
-
-    pub(crate) fn plan_submit(&self) -> Result<PendingSubmit, WindowError> {
-        self.timeline.window().plan_submit()
-    }
-
-    pub(crate) fn commit_submit(
-        &mut self,
-        pending: PendingSubmit,
-        fence: Rc<dyn Fence>,
-        storage: Retained,
-    ) -> Completion {
-        let serial = {
-            let mut state = self.timeline.state.borrow_mut();
-            let (next, serial) = state.window.commit_submit(pending);
-            state.window = next;
-            state.pending.push_back(Submission { fence, storage });
-            serial
-        };
+    pub(super) fn push(&self, serial: u64, fence: Rc<dyn Fence>, storage: Retained) -> Completion {
+        let mut state = self.0.state.borrow_mut();
+        state.window = state.window.push(serial);
+        state.pending.push_back(Submission { fence, storage });
         Completion {
-            timeline: self.timeline.clone(),
+            shared: self.0.clone(),
             serial,
         }
     }
 
-    pub fn pending(&self) -> usize {
-        self.timeline.window().pending()
+    pub(super) fn pending(&self) -> usize {
+        self.0.window().pending()
     }
 
-    pub fn collect(&mut self) -> Result<(), TimelineError> {
-        let Some(range) = self.timeline.window().uncompleted_serials() else {
-            return Ok(());
-        };
-        for n in range.rev() {
-            if self.timeline.observe(n, false)? {
-                break;
+    pub(super) fn collect(&self) -> Result<(), TimelineError> {
+        if let Some(range) = self.0.window().uncompleted_serials() {
+            for serial in range.rev() {
+                if self.0.observe(serial, false)? {
+                    break;
+                }
             }
         }
         Ok(())
     }
 
-    pub fn drain(&mut self) -> Result<(), TimelineError> {
-        let target = self.timeline.window().latest();
-        self.timeline.observe(target, true).map(|_| ())
-    }
-}
-
-impl<B: Backend> Drop for Queue<B> {
-    fn drop(&mut self) {
-        let _ = self.drain();
+    pub(super) fn drain(&self) -> Result<(), TimelineError> {
+        let target = self.0.window().latest();
+        self.0.observe(target, true)?;
+        Ok(())
     }
 }
