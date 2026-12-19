@@ -1,8 +1,5 @@
 use super::access::{Access::*, AccessError, AccessTable};
-use crate::{
-    command::Trace,
-    resource::{Action, Resource},
-};
+use crate::resource::{Action, Resource};
 use std::rc::Rc;
 
 #[test]
@@ -15,8 +12,8 @@ fn identity_belongs_to_the_logical_record() {
     assert_ne!(first.id(), second.id());
 
     let table = AccessTable::default();
-    let plan = table.plan(&Trace::default()).unwrap();
-    assert!(plan.dependencies().is_empty());
+    let transition = table.prepare([]).unwrap();
+    assert!(transition.dependencies().is_empty());
 
     let weak = Rc::downgrade(&native);
     let alias = first.clone();
@@ -32,8 +29,10 @@ fn access_table_prunes_dropped_resources_and_avoids_id_reuse() {
     let mut table = AccessTable::default();
     let first = Resource::new(&owner, Rc::new(()));
     let first_id = first.id();
-    let (_, plan) = table.plan_single(&first, 0, Action::WriteFull).unwrap();
-    table.commit(plan);
+    let transition = table
+        .prepare([(&first, &[(0, Action::WriteFull)][..])])
+        .unwrap();
+    table.commit(transition);
     assert_eq!(table.get(&first), Written);
     assert_eq!(table.len(), 1);
 
@@ -52,17 +51,21 @@ fn single_resource_transition_publishes_only_on_commit() {
     let mut table = AccessTable::default();
     let color = Resource::new(&owner, Rc::new(()));
     assert_eq!(
-        table.plan_single(&color, 0, Action::Read).err(),
+        table.prepare([(&color, &[(0, Action::Read)][..])]).err(),
         Some(AccessError::ReadBeforeWrite)
     );
-    let (dep, plan) = table.plan_single(&color, 0, Action::WriteFull).unwrap();
+    let transition = table
+        .prepare([(&color, &[(0, Action::WriteFull)][..])])
+        .unwrap();
+    let dep = transition.dependencies()[0];
     assert_eq!((dep.from, dep.to), (Empty, Written));
     assert_eq!(table.get(&color), Empty);
-    table.commit(plan);
+    table.commit(transition);
     assert_eq!(table.get(&color), Written);
 
-    let (dep, plan) = table.plan_single(&color, 0, Action::Read).unwrap();
+    let transition = table.prepare([(&color, &[(0, Action::Read)][..])]).unwrap();
+    let dep = transition.dependencies()[0];
     assert_eq!((dep.from, dep.to), (Written, Read));
-    drop(plan);
+    drop(transition);
     assert_eq!(table.get(&color), Written);
 }

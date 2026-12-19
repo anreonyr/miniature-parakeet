@@ -137,17 +137,17 @@ impl Backend for Validator {
         Ok(())
     }
 
-    fn submit(&self, _: (), plan: &[Dependency]) -> Result<Rc<dyn Fence>, BackendError> {
+    fn submit(&self, _: (), dependencies: &[Dependency]) -> Result<Rc<dyn Fence>, BackendError> {
         if self.reject.get() {
             return Err(BackendError::new("rejected"));
         }
-        for d in plan {
+        for d in dependencies {
             require(
                 d.to != Access::Presented || d.from == Access::Written,
                 "presentation requires written target",
             )?;
         }
-        *self.trace.borrow_mut() = plan.to_vec();
+        *self.trace.borrow_mut() = dependencies.to_vec();
         Ok(Rc::new(Pending {
             ready: Cell::new(false),
             retired: self.retired.clone(),

@@ -63,10 +63,10 @@ impl Backend for Driver {
         }
     }
 
-    fn submit(&self, n: usize, plan: &[Dependency]) -> Result<Rc<dyn Fence>, BackendError> {
+    fn submit(&self, n: usize, dependencies: &[Dependency]) -> Result<Rc<dyn Fence>, BackendError> {
         assert_eq!(n, 16);
-        assert_eq!(plan[0].from, Access::Empty);
-        assert_eq!(plan[0].to, Access::Written);
+        assert_eq!(dependencies[0].from, Access::Empty);
+        assert_eq!(dependencies[0].to, Access::Written);
         Ok(Rc::new(Finished))
     }
 

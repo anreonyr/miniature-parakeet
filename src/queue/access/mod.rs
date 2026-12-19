@@ -1,10 +1,7 @@
 //! `Queue`-owned access table encapsulating the pure `Access` leaf state machine.
 mod state;
 
-use crate::{
-    command::Trace,
-    resource::{Action, Record, Resource, ResourceId},
-};
+use crate::resource::{Action, Record, Resource, ResourceId};
 pub use state::{Access, AccessError, Dependency};
 use std::{collections::HashMap, rc::Weak};
 
@@ -18,12 +15,12 @@ struct Tracked {
 #[derive(Default)]
 pub(in crate::queue) struct AccessTable(HashMap<ResourceId, Tracked>);
 
-pub(in crate::queue) struct AccessPlan {
+pub(in crate::queue) struct AccessTransition {
     dependencies: Vec<Dependency>,
     updates: Vec<(ResourceId, Weak<Record>, Access)>,
 }
 
-impl AccessPlan {
+impl AccessTransition {
     pub(in crate::queue) fn dependencies(&self) -> &[Dependency] {
         &self.dependencies
     }
@@ -36,10 +33,13 @@ impl AccessTable {
             .map_or(Access::Empty, |tracked| tracked.access)
     }
 
-    pub(in crate::queue) fn plan(&self, trace: &Trace) -> Result<AccessPlan, AccessError> {
+    pub(in crate::queue) fn prepare<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (&'a Resource, &'a [(usize, Action)])>,
+    ) -> Result<AccessTransition, AccessError> {
         let mut dependencies = Vec::new();
         let mut updates = Vec::new();
-        for (resource, actions) in trace.entries() {
+        for (resource, actions) in entries {
             let id = resource.id();
             let mut access = self.get(resource);
             for &(op, action) in actions {
@@ -50,31 +50,14 @@ impl AccessTable {
             updates.push((id, resource.downgrade(), access));
         }
         dependencies.sort_by_key(|dep| dep.op);
-        Ok(AccessPlan {
+        Ok(AccessTransition {
             dependencies,
             updates,
         })
     }
 
-    pub(in crate::queue) fn plan_single(
-        &self,
-        resource: &Resource,
-        op: usize,
-        action: Action,
-    ) -> Result<(Dependency, AccessPlan), AccessError> {
-        let id = resource.id();
-        let (dependency, next) = self.get(resource).step(id, op, action)?;
-        Ok((
-            dependency,
-            AccessPlan {
-                dependencies: vec![dependency],
-                updates: vec![(id, resource.downgrade(), next)],
-            },
-        ))
-    }
-
-    pub(in crate::queue) fn commit(&mut self, plan: AccessPlan) {
-        for (id, alive, access) in plan.updates {
+    pub(in crate::queue) fn commit(&mut self, transition: AccessTransition) {
+        for (id, alive, access) in transition.updates {
             self.0.insert(id, Tracked { alive, access });
         }
         self.prune();

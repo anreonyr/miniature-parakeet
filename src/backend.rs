@@ -69,14 +69,14 @@ pub trait Backend: Clone + 'static {
     ) -> Result<Self::Bindings, BackendError>;
     /// Honor operations in order, including dependencies on earlier submissions.
     fn encode(&self, ops: &[Op<Self>]) -> Result<Self::Commands, BackendError>;
-    /// The plan is resolved at submission, not recording time. Each transition
+    /// The dependencies are resolved at submission, not recording time. Each transition
     /// must be honored at its op boundary by native barriers or implicit tracking.
     /// Transfer destinations are made readable by Barrier. Attachment contents
     /// are discarded at pass start. Present follows the last color write.
     fn submit(
         &self,
         commands: Self::Commands,
-        plan: &[Dependency],
+        dependencies: &[Dependency],
     ) -> Result<Rc<dyn Fence>, BackendError>;
     /// Synchronous readback after queue drain.
     fn read(

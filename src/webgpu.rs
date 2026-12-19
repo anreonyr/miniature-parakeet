@@ -542,10 +542,10 @@ impl Backend for Context {
     fn submit(
         &self,
         commands: Commands,
-        plan: &[Dependency],
+        dependencies: &[Dependency],
     ) -> Result<Rc<dyn Fence>, BackendError> {
         // wgpu tracks transitions on actual operations and resolves cross-submit state.
-        if plan
+        if dependencies
             .iter()
             .any(|dep| dep.to == Access::Presented && dep.from != Access::Written)
         {

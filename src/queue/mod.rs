@@ -87,13 +87,13 @@ impl<B: Backend> Queue<B> {
         commands: CommandBuffer<B>,
         extra: Option<Rc<dyn Keep>>,
     ) -> Result<Completion, SubmitError> {
-        let plan = self.access.plan(&commands.trace)?;
+        let transition = self.access.prepare(commands.trace.entries())?;
         let serial = self.timeline.next_serial()?;
         let fence = self
             .device
             .backend()
-            .submit(commands.raw, plan.dependencies())?;
-        self.access.commit(plan);
+            .submit(commands.raw, transition.dependencies())?;
+        self.access.commit(transition);
         let retained = commands.trace.into_resources();
         Ok(self
             .timeline
@@ -130,9 +130,14 @@ impl<B: Backend> Queue<B> {
             return Err(ReadbackError::NotReadableColorTarget);
         }
         self.drain()?;
-        let (dependency, plan) = self.access.plan_single(&texture.inner, 0, Action::Read)?;
-        let pixels = self.device.backend().read(texture, dependency)?;
-        self.access.commit(plan);
+        let transition = self
+            .access
+            .prepare([(&texture.inner, &[(0, Action::Read)][..])])?;
+        let pixels = self
+            .device
+            .backend()
+            .read(texture, transition.dependencies()[0])?;
+        self.access.commit(transition);
         Ok(pixels)
     }
 

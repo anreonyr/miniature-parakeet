@@ -387,7 +387,7 @@ fn last_observer_transfers_to_backend() -> TestResult<()> {
 }
 
 #[test]
-fn overwritten_bindings_and_access_plan() -> TestResult<()> {
+fn overwritten_bindings_and_access_transitions() -> TestResult<()> {
     let (d, mut q, b) = model();
     let src = buf(&d, BufferUsage::Staging);
     let v = buf(&d, BufferUsage::Vertex);
@@ -426,9 +426,9 @@ fn overwritten_bindings_and_access_plan() -> TestResult<()> {
         .iter()
         .any(|x| x.id == src.id() && x.from == Access::Written && x.to == Access::Read));
     q.submit(draw)?.wait()?;
-    let plan = b.trace.borrow();
-    assert_eq!(plan.len(), 4);
-    assert!(plan
+    let dependencies = b.trace.borrow();
+    assert_eq!(dependencies.len(), 4);
+    assert!(dependencies
         .iter()
         .any(|x| x.id == u.id() && x.from == Access::Written && x.to == Access::Read));
     Ok(())
@@ -440,12 +440,12 @@ fn frame_transitions_and_rejection() -> TestResult<()> {
     let (mut s, _) = window(&d);
     let f = s.acquire()?;
     let done = present_clear(&mut q, &mut s, f)?;
-    let plan = b.trace.borrow();
-    assert_eq!(plan.len(), 2);
-    assert_eq!(plan[0].from, Access::Empty);
-    assert_eq!(plan[0].to, Access::Written);
-    assert_eq!(plan[1].from, Access::Written);
-    assert_eq!(plan[1].to, Access::Presented);
+    let dependencies = b.trace.borrow();
+    assert_eq!(dependencies.len(), 2);
+    assert_eq!(dependencies[0].from, Access::Empty);
+    assert_eq!(dependencies[0].to, Access::Written);
+    assert_eq!(dependencies[1].from, Access::Written);
+    assert_eq!(dependencies[1].to, Access::Presented);
     done.wait()?;
     Ok(s.close()?)
 }
