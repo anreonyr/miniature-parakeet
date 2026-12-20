@@ -1,5 +1,7 @@
 //! `Queue`-owned access table encapsulating the pure `Access` leaf state machine.
 mod state;
+#[cfg(test)]
+mod tests;
 
 use crate::resource::{Action, Record, Resource, ResourceId};
 pub use state::{Access, AccessError, Dependency};
@@ -13,42 +15,50 @@ struct Tracked {
 /// Single-timeline source of truth for published resource access states.
 /// Owned directly by `Queue` (no interior mutability); dead entries are pruned via `Weak`.
 #[derive(Default)]
-pub(in crate::queue) struct AccessTable(HashMap<ResourceId, Tracked>);
+pub(super) struct Table(HashMap<ResourceId, Tracked>);
 
-pub(in crate::queue) struct AccessTransition<'a> {
-    table: &'a mut AccessTable,
+/// An exclusive borrow couples the backend dependencies to their unpublished changes.
+/// Dropping a transition leaves all published accesses unchanged.
+#[must_use = "apply the transition only after the backend accepts the commands"]
+pub(super) struct Transition<'a> {
+    table: &'a mut Table,
     dependencies: Vec<Dependency>,
-    updates: Vec<(ResourceId, Weak<Record>, Access)>,
+    changes: Vec<(ResourceId, Tracked)>,
 }
 
-impl AccessTransition<'_> {
-    pub(in crate::queue) fn dependencies(&self) -> &[Dependency] {
+impl Transition<'_> {
+    pub(super) fn dependencies(&self) -> &[Dependency] {
         &self.dependencies
     }
 
-    pub(in crate::queue) fn commit(self) {
-        for (id, alive, access) in self.updates {
-            self.table.0.insert(id, Tracked { alive, access });
+    pub(super) fn apply(self) {
+        for (id, tracked) in self.changes {
+            self.table.0.insert(id, tracked);
         }
     }
 }
 
-impl AccessTable {
+impl Table {
     #[cfg(test)]
-    pub(in crate::queue) fn get(&self, resource: &Resource) -> Access {
+    pub(super) fn get(&self, resource: &Resource) -> Access {
         self.0
             .get(&resource.id())
             .map_or(Access::Empty, |tracked| tracked.access)
     }
 
-    pub(in crate::queue) fn prepare<'a>(
+    pub(super) fn transition<'a>(
         &mut self,
         entries: impl IntoIterator<Item = (&'a Resource, &'a [(usize, Action)])>,
-    ) -> Result<AccessTransition<'_>, AccessError> {
+    ) -> Result<Transition<'_>, AccessError> {
         let mut dependencies = Vec::new();
-        let mut updates = Vec::new();
+        let mut changes = Vec::new();
         let mut new_entries = 0;
+        // Trace yields one entry per identity. Held-only resources have no
+        // access to publish and stay alive independently through Retained.
         for (resource, actions) in entries {
+            if actions.is_empty() {
+                continue;
+            }
             let id = resource.id();
             let mut access = match self.0.get(&id) {
                 Some(tracked) => tracked.access,
@@ -58,27 +68,51 @@ impl AccessTable {
                 }
             };
             for &(op, action) in actions {
-                let (dependency, next) = access.step(id, op, action)?;
-                access = next;
+                let dependency = access.step(id, op, action)?;
+                access = dependency.to;
                 dependencies.push(dependency);
             }
-            updates.push((id, resource.downgrade(), access));
+            changes.push((
+                id,
+                Tracked {
+                    alive: resource.downgrade(),
+                    access,
+                },
+            ));
         }
         dependencies.sort_by_key(|dep| dep.op);
         self.0.reserve(new_entries);
-        Ok(AccessTransition {
+        Ok(Transition {
             table: self,
             dependencies,
-            updates,
+            changes,
         })
     }
 
-    pub(in crate::queue) fn prune(&mut self) {
+    /// A read can only succeed on an existing initialized entry.
+    /// Keep the entry unchanged if the synchronous operation fails.
+    pub(super) fn with_read<T, E>(
+        &mut self,
+        resource: &Resource,
+        read: impl FnOnce(Dependency) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<AccessError>,
+    {
+        let id = resource.id();
+        let tracked = self.0.get_mut(&id).ok_or(AccessError::ReadBeforeWrite)?;
+        let dep = tracked.access.step(id, 0, Action::Read)?;
+        let result = read(dep)?;
+        tracked.access = dep.to;
+        Ok(result)
+    }
+
+    pub(super) fn prune(&mut self) {
         self.0.retain(|_, tracked| tracked.alive.strong_count() > 0);
     }
 
     #[cfg(test)]
-    pub(in crate::queue) fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.0.len()
     }
 }

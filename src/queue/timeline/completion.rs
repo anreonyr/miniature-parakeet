@@ -1,6 +1,39 @@
-//! One holder's dependency on a queue prefix.
-use super::{Completion, TimelineError};
+//! Completion receipts and independent last-use relations.
+use super::{Shared, TimelineError};
+use std::{fmt, rc::Rc};
 use thiserror::Error;
+
+#[derive(Clone)]
+pub struct Completion {
+    shared: Rc<Shared>,
+    serial: u64,
+}
+
+impl fmt::Debug for Completion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Completion")
+            .field("serial", &self.serial)
+            .finish()
+    }
+}
+
+impl Completion {
+    pub(super) fn new(shared: Rc<Shared>, serial: u64) -> Self {
+        Self { shared, serial }
+    }
+
+    fn covers(&self, other: &Self) -> Option<bool> {
+        Rc::ptr_eq(&self.shared, &other.shared).then_some(self.serial >= other.serial)
+    }
+
+    pub fn wait(&self) -> Result<(), TimelineError> {
+        self.shared.wait(self.serial)
+    }
+
+    pub fn is_complete(&self) -> Result<bool, TimelineError> {
+        self.shared.poll(self.serial)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("cannot merge completions from different timelines")]
