@@ -779,3 +779,24 @@ fn readback_uninitialized_texture_returns_state_error() -> TestResult<()> {
     assert_eq!(q.access(&color.inner), Access::Empty);
     Ok(())
 }
+
+#[test]
+fn rejected_frame_keeps_the_previous_display_dependency() -> TestResult<()> {
+    let (device, mut queue, driver) = model();
+    let (mut presenter, display) = window(&device);
+    let frame = presenter.acquire()?;
+    let first = present_clear(&mut queue, &mut presenter, frame)?;
+    driver.reject.set(true);
+    let frame = presenter.acquire()?;
+    assert!(matches!(
+        present_clear(&mut queue, &mut presenter, frame),
+        Err(PresentError::Submit(SubmitError::Backend(_)))
+    ));
+    assert_eq!(display.returned.get(), 2);
+    assert_eq!(display.presented.get(), 1);
+    assert_eq!(queue.pending(), 1);
+    assert_eq!(presenter.close(), Err(CloseError::Lease(LeaseError::Busy)));
+    first.wait()?;
+    presenter.close()?;
+    Ok(())
+}

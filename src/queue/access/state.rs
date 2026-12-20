@@ -55,17 +55,13 @@ impl Access {
         id: ResourceId,
         op: usize,
         action: Action,
-    ) -> Result<(Dependency, Self), AccessError> {
-        let next = self.successor(action)?;
-        Ok((
-            Dependency {
-                id,
-                op,
-                from: self,
-                to: next,
-            },
-            next,
-        ))
+    ) -> Result<Dependency, AccessError> {
+        Ok(Dependency {
+            id,
+            op,
+            from: self,
+            to: self.successor(action)?,
+        })
     }
 }
 

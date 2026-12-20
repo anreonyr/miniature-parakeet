@@ -1,7 +1,4 @@
-use super::{
-    window::{Lookup, Window},
-    Completion, Retained, Shared, Submission, TimelineError,
-};
+use super::{Completion, Retained, Timeline, TimelineError, WindowError};
 use crate::backend::{BackendError, Fence};
 use std::{cell::Cell, rc::Rc};
 
@@ -9,11 +6,15 @@ use std::{cell::Cell, rc::Rc};
 struct StubFence {
     ready: Cell<bool>,
     fail_wait: Cell<bool>,
+    fail_poll: Cell<bool>,
     retired: Cell<u32>,
 }
 
 impl Fence for StubFence {
     fn poll(&self) -> Result<bool, BackendError> {
+        if self.fail_poll.get() {
+            return Err(BackendError::new("poll failed"));
+        }
         Ok(self.ready.get())
     }
 
@@ -31,106 +32,218 @@ impl Fence for StubFence {
 }
 
 struct ObserveOnDrop {
-    shared: Rc<Shared>,
-    serial: u64,
+    receipt: Cell<Option<Completion>>,
     observed: Rc<Cell<bool>>,
 }
 
 impl Drop for ObserveOnDrop {
     fn drop(&mut self) {
-        let complete = self.shared.observe(self.serial, false).unwrap();
+        let complete = self.receipt.take().unwrap().is_complete().unwrap();
         self.observed.set(complete);
     }
 }
 
 fn enqueue(
-    shared: &Rc<Shared>,
+    timeline: &mut Timeline,
     fence: Rc<dyn Fence>,
     storage: Retained,
 ) -> Result<Completion, TimelineError> {
-    let mut state = shared.state.borrow_mut();
-    let serial = state.window.next_serial()?;
-    state.window = state.window.push(serial);
-    state.pending.push_back(Submission { fence, storage });
-    Ok(Completion {
-        shared: shared.clone(),
-        serial,
-    })
+    let publish = timeline.reserve()?;
+    Ok(publish(fence, storage))
 }
 
 #[test]
-fn window_lookup_and_successor() {
-    let mut window = Window::default();
-    assert_eq!(window.latest(), 0);
-    assert_eq!(window.pending(), 0);
-    assert_eq!(window.lookup(0), Lookup::Completed);
-    assert_eq!(window.lookup(1), Lookup::Unknown);
-    assert_eq!(window.uncompleted_serials(), None);
-
-    let s1 = window.next_serial().unwrap();
-    assert_eq!(s1, 1);
-    window = window.push(s1);
-    let s2 = window.next_serial().unwrap();
-    assert_eq!(s2, 2);
-    window = window.push(s2);
-
-    assert_eq!(window.pending(), 2);
-    assert_eq!(window.lookup(1), Lookup::Pending(0));
-    assert_eq!(window.lookup(2), Lookup::Pending(1));
-    assert_eq!(window.lookup(3), Lookup::Unknown);
-    assert_eq!(
-        window.uncompleted_serials().unwrap().collect::<Vec<_>>(),
-        [1, 2]
-    );
-
-    let (next, retired) = window.complete(2);
-    assert_eq!(retired, 2);
-    assert_eq!(next.pending(), 0);
-    assert_eq!(next.lookup(1), Lookup::Completed);
-    assert_eq!(next.lookup(2), Lookup::Completed);
-    assert_eq!(next.complete(1), (next, 0));
-    assert_eq!(next.complete(99), (next, 0));
-    assert_eq!(Window::default().complete(5), (Window::default(), 0));
+fn prefix_lookup_and_retirement() -> Result<(), TimelineError> {
+    let mut timeline = Timeline::default();
+    assert_eq!(timeline.outstanding(), None);
+    assert!(timeline.observers().poll(0)?);
+    assert!(matches!(
+        timeline.observers().poll(1),
+        Err(TimelineError::Window(WindowError::UnknownSubmission))
+    ));
+    let first = enqueue(
+        &mut timeline,
+        Rc::new(StubFence::default()),
+        Retained::new(vec![], None),
+    )?;
+    let second = enqueue(
+        &mut timeline,
+        Rc::new(StubFence::default()),
+        Retained::new(vec![], None),
+    )?;
+    assert_eq!(timeline.outstanding(), Some(1..=2));
+    assert!(!first.is_complete()?);
+    assert!(!second.is_complete()?);
+    first.wait()?;
+    assert_eq!(timeline.outstanding(), Some(2..=2));
+    assert!(first.is_complete()?);
+    assert!(!second.is_complete()?);
+    second.wait()?;
+    second.wait()?;
+    assert_eq!(timeline.outstanding(), None);
+    assert_eq!(timeline.pending(), 0);
+    Ok(())
 }
 
 #[test]
 fn timeline_retires_prefix_and_handles_failure_and_reentrancy() -> Result<(), TimelineError> {
-    let shared = Rc::new(Shared::default());
+    let mut timeline = Timeline::default();
     let f1 = Rc::new(StubFence::default());
     let f2 = Rc::new(StubFence::default());
     let observed = Rc::new(Cell::new(false));
     let payload = Rc::new(ObserveOnDrop {
-        shared: shared.clone(),
-        serial: 1,
+        receipt: Cell::default(),
         observed: observed.clone(),
     });
-    let c1 = enqueue(&shared, f1, Retained::new(vec![], Some(payload)))?;
-    let c2 = enqueue(&shared, f2.clone(), Retained::new(vec![], None))?;
-    assert_eq!(shared.state.borrow().window.pending(), 2);
+    let c1 = enqueue(
+        &mut timeline,
+        f1,
+        Retained::new(vec![], Some(payload.clone())),
+    )?;
+    payload.receipt.set(Some(c1.clone()));
+    drop(payload);
+    let c2 = enqueue(&mut timeline, f2.clone(), Retained::new(vec![], None))?;
+    assert_eq!(timeline.pending(), 2);
 
     f2.fail_wait.set(true);
     assert!(matches!(c2.wait(), Err(TimelineError::Backend(_))));
-    assert_eq!(shared.state.borrow().window.pending(), 2);
+    assert_eq!(timeline.pending(), 2);
     assert!(!observed.get());
 
     f2.fail_wait.set(false);
-    let latest = shared.state.borrow().window.latest();
-    shared.observe(latest, true)?;
-    assert_eq!(shared.state.borrow().window.pending(), 0);
+    timeline.drain()?;
+    assert_eq!(timeline.pending(), 0);
     assert!(c1.is_complete()?);
     assert!(observed.get());
 
     let f3 = Rc::new(StubFence::default());
     f3.ready.set(true);
-    let _c3 = enqueue(&shared, f3, Retained::new(vec![], None))?;
-    let latest = shared.state.borrow().window.latest();
-    shared.observe(latest, false)?;
-    assert_eq!(shared.state.borrow().window.pending(), 0);
+    let _c3 = enqueue(&mut timeline, f3, Retained::new(vec![], None))?;
+    timeline.collect()?;
+    assert_eq!(timeline.pending(), 0);
 
     let f4 = Rc::new(StubFence::default());
     f4.fail_wait.set(true);
-    let _c4 = enqueue(&shared, f4.clone(), Retained::new(vec![], None))?;
-    drop((c1, c2, _c3, _c4, shared));
+    let _c4 = enqueue(&mut timeline, f4.clone(), Retained::new(vec![], None))?;
+    drop((c1, c2, _c3, _c4, timeline));
     assert_eq!(f4.retired.get(), 1);
+    Ok(())
+}
+
+#[test]
+fn unused_append_preserves_serial_and_allows_retirement() -> Result<(), TimelineError> {
+    let mut timeline = Timeline::default();
+    let first = enqueue(
+        &mut timeline,
+        Rc::new(StubFence::default()),
+        Retained::new(vec![], None),
+    )?;
+    {
+        let _unused = timeline.reserve()?;
+    }
+    let publish = timeline.reserve()?;
+    first.wait()?;
+    let second = publish(Rc::new(StubFence::default()), Retained::new(vec![], None));
+    assert_eq!(timeline.outstanding(), Some(2..=2));
+    assert_eq!(timeline.pending(), 1);
+    assert!(first.is_complete()?);
+    assert!(!second.is_complete()?);
+    second.wait()?;
+    assert_eq!(timeline.pending(), 0);
+    Ok(())
+}
+
+#[derive(Default)]
+struct ReentrantFence(Cell<Option<Completion>>);
+
+impl Fence for ReentrantFence {
+    fn poll(&self) -> Result<bool, BackendError> {
+        // A callback completes a later submission before returning the stale sample.
+        self.0.take().unwrap().wait().unwrap();
+        Ok(false)
+    }
+
+    fn wait(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+    fn retire(&self, _: Retained) {
+        unreachable!()
+    }
+}
+
+#[test]
+fn nested_completion_takes_precedence_over_stale_poll() -> Result<(), TimelineError> {
+    let mut timeline = Timeline::default();
+    let callback = Rc::new(ReentrantFence::default());
+    let first = enqueue(&mut timeline, callback.clone(), Retained::new(vec![], None))?;
+    let second = enqueue(
+        &mut timeline,
+        Rc::new(StubFence::default()),
+        Retained::new(vec![], None),
+    )?;
+    callback.0.set(Some(second));
+    assert!(first.is_complete()?);
+    assert_eq!(timeline.pending(), 0);
+    Ok(())
+}
+
+#[test]
+fn failed_poll_preserves_both_observers() -> Result<(), TimelineError> {
+    let mut timeline = Timeline::default();
+    let fence = Rc::new(StubFence::default());
+    let done = enqueue(&mut timeline, fence.clone(), Retained::new(vec![], None))?;
+    let mut display = crate::LastUse::from(done.clone());
+    let mut slot = crate::LastUse::from(done);
+    fence.fail_poll.set(true);
+    assert!(matches!(display.poll(), Err(TimelineError::Backend(_))));
+    fence.fail_poll.set(false);
+    assert!(!display.poll()?);
+    assert_eq!(timeline.pending(), 1);
+    slot.wait()?;
+    assert!(display.poll()?);
+    assert_eq!(timeline.pending(), 0);
+    Ok(())
+}
+
+#[test]
+fn exhausted_serial_stays_exhausted_after_retirement() -> Result<(), TimelineError> {
+    let mut timeline = Timeline::at(u64::MAX - 1);
+    let last = enqueue(
+        &mut timeline,
+        Rc::new(StubFence::default()),
+        Retained::new(vec![], None),
+    )?;
+    assert_eq!(timeline.outstanding(), Some(u64::MAX..=u64::MAX));
+    assert!(matches!(
+        timeline.reserve(),
+        Err(WindowError::CounterExhausted)
+    ));
+    assert_eq!(timeline.pending(), 1);
+    last.wait()?;
+    assert_eq!(timeline.outstanding(), None);
+    assert!(matches!(
+        timeline.reserve(),
+        Err(WindowError::CounterExhausted)
+    ));
+    Ok(())
+}
+
+#[test]
+fn collect_retires_only_the_completed_prefix() -> Result<(), TimelineError> {
+    let mut timeline = Timeline::default();
+    let ready = Rc::new(StubFence::default());
+    let first = enqueue(&mut timeline, ready.clone(), Retained::new(vec![], None))?;
+    let later = enqueue(
+        &mut timeline,
+        Rc::new(StubFence::default()),
+        Retained::new(vec![], None),
+    )?;
+    ready.ready.set(true);
+    timeline.collect()?;
+    assert!(first.is_complete()?);
+    assert!(!later.is_complete()?);
+    assert_eq!(timeline.outstanding(), Some(2..=2));
+    timeline.drain()?;
+    assert!(later.is_complete()?);
     Ok(())
 }
