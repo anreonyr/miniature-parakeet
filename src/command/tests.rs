@@ -1,7 +1,7 @@
 use super::{
-    ir::RenderDesc,
+    ir::{Command, RenderPass},
     trace::{RecordingError, RecordingEvent, Trace},
-    CommandEncoder,
+    CommandBuffer,
 };
 use crate::{
     device::{Device, Format, TextureDesc, TextureUsage},
@@ -15,7 +15,7 @@ fn make_resource() -> Resource {
 }
 
 #[test]
-fn render_pass_drop_commits_and_restores_encoder() {
+fn compile_accepts_multiple_render_passes_in_sequence() {
     let validator = Rc::new(Validator::default());
     let (device, _queue) = Device::pair(validator.clone());
     let target = device
@@ -26,25 +26,24 @@ fn render_pass_drop_commits_and_restores_encoder() {
             usage: TextureUsage::Color,
         })
         .unwrap();
-    let mut encoder = CommandEncoder::new(&device);
-    {
-        let _pass = encoder
-            .begin_render(RenderDesc {
+    CommandBuffer::compile(
+        &device,
+        [
+            Command::Render(RenderPass {
                 color: (&target).into(),
                 depth: None,
                 clear: [0.; 4],
-            })
-            .unwrap();
-    }
-    encoder
-        .begin_render(RenderDesc {
-            color: (&target).into(),
-            depth: None,
-            clear: [1.; 4],
-        })
-        .unwrap()
-        .end();
-    encoder.finish().unwrap();
+                draws: vec![],
+            }),
+            Command::Render(RenderPass {
+                color: (&target).into(),
+                depth: None,
+                clear: [1.; 4],
+                draws: vec![],
+            }),
+        ],
+    )
+    .unwrap();
     assert_eq!(validator.operations.get(), 2);
 }
 

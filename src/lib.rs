@@ -16,10 +16,9 @@ pub mod webgpu;
 // 1. Backend protocol errors (IR types live under `gpu::backend`)
 pub use backend::{BackendError, DisplayError};
 
-// 2. Stage 1 — Device, handles, and command recording
+// 2. Stage 1 — Device, handles, and declarative command compiler
 pub use command::{
-    ColorTarget, CommandBuffer, CommandEncoder, CommandError, PassError, RecordingError,
-    RenderDesc, RenderPass,
+    ColorTarget, Command, CommandBuffer, CommandError, Draw, PassError, RecordingError, RenderPass,
 };
 pub use device::{
     Attribute, Binding, Bindings, Buffer, BufferDesc, BufferUsage, Device, DeviceError, Format,

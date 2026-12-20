@@ -6,7 +6,7 @@ mod timeline;
 
 use crate::{
     backend::{Backend, BackendError},
-    command::{CommandBuffer, CommandEncoder, CommandError},
+    command::{CommandBuffer, CommandError},
     device::{Buffer, Device, Format, Texture, TextureUsage},
     resource::{Action, Keep},
 };
@@ -114,9 +114,7 @@ impl<B: Backend> Queue<B> {
         offset: u64,
         data: &[u8],
     ) -> Result<Completion, WriteError> {
-        let mut encoder = CommandEncoder::new(&self.device);
-        encoder.write(buffer, offset, data)?;
-        let commands = encoder.finish()?;
+        let commands = CommandBuffer::compile_write(&self.device, buffer, offset, data)?;
         Ok(self.submit(commands)?)
     }
 

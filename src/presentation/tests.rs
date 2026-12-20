@@ -1,6 +1,6 @@
 use super::{present, PresentError, Presenter};
 use crate::{
-    command::{CommandError, RenderDesc},
+    command::{Command, CommandError, RenderPass},
     device::{Device, Format, TextureDesc, TextureUsage},
     queue::{Access, AccessError, SubmitError},
     validation::{Validator, Window},
@@ -27,15 +27,13 @@ fn present_rejects_foreign_presenter_and_releases_lease() {
 
     let frame = presenter_a.acquire().unwrap();
     assert!(matches!(
-        present(&mut queue, &mut presenter_b, frame, |encoder, color| {
-            encoder
-                .begin_render(RenderDesc {
-                    color,
-                    depth: None,
-                    clear: [0.; 4],
-                })?
-                .end();
-            Ok(())
+        present(&mut queue, &mut presenter_b, frame, |color| {
+            vec![Command::Render(RenderPass {
+                color,
+                depth: None,
+                clear: [0.; 4],
+                draws: vec![],
+            })]
         }),
         Err(PresentError::ForeignPresenter)
     ));
@@ -63,15 +61,13 @@ fn present_display_error_returns_committed_completion() {
 
     let frame = presenter.acquire().unwrap();
     window.fail.set(true);
-    let err = present(&mut queue, &mut presenter, frame, |encoder, color| {
-        encoder
-            .begin_render(RenderDesc {
-                color,
-                depth: None,
-                clear: [0.; 4],
-            })?
-            .end();
-        Ok(())
+    let err = present(&mut queue, &mut presenter, frame, |color| {
+        vec![Command::Render(RenderPass {
+            color,
+            depth: None,
+            clear: [0.; 4],
+            draws: vec![],
+        })]
     })
     .unwrap_err();
     match err {
@@ -92,7 +88,7 @@ fn present_without_render_rejected() {
     let mut presenter = Presenter::new(device, Box::new(window), Format::Rgba8, (4, 4));
     let frame = presenter.acquire().unwrap();
     assert!(matches!(
-        present(&mut queue, &mut presenter, frame, |_, _| Ok(())),
+        present(&mut queue, &mut presenter, frame, |_| vec![]),
         Err(PresentError::Submit(SubmitError::Access(
             AccessError::PresentWithoutWrite
         )))
@@ -107,8 +103,13 @@ fn present_command_error_releases_lease() {
     let window = Rc::new(Window::default());
     let mut presenter = Presenter::new(device, Box::new(window.clone()), Format::Rgba8, (4, 4));
     let frame = presenter.acquire().unwrap();
-    let err = present(&mut queue, &mut presenter, frame, |_, _| {
-        Err(CommandError::InvalidClearColor)
+    let err = present(&mut queue, &mut presenter, frame, |color| {
+        vec![Command::Render(RenderPass {
+            color,
+            depth: None,
+            clear: [f64::NAN; 4],
+            draws: vec![],
+        })]
     })
     .unwrap_err();
     assert!(matches!(
@@ -136,22 +137,21 @@ fn present_supports_offscreen_and_frame_passes_together() {
         })
         .unwrap();
     let frame = presenter.acquire().unwrap();
-    let done = present(&mut queue, &mut presenter, frame, |encoder, color| {
-        encoder
-            .begin_render(RenderDesc {
+    let done = present(&mut queue, &mut presenter, frame, |color| {
+        vec![
+            Command::Render(RenderPass {
                 color: (&offscreen).into(),
                 depth: None,
                 clear: [0.2, 0.4, 0.6, 1.0],
-            })?
-            .end();
-        encoder
-            .begin_render(RenderDesc {
+                draws: vec![],
+            }),
+            Command::Render(RenderPass {
                 color,
                 depth: None,
                 clear: [0.0; 4],
-            })?
-            .end();
-        Ok(())
+                draws: vec![],
+            }),
+        ]
     })
     .unwrap();
     assert_eq!(queue.access(&offscreen.inner), Access::Written);

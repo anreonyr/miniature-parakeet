@@ -30,13 +30,13 @@ cargo test --locked --all-targets -- --include-ignored --test-threads=1
 use gpu::*;
 let (device, mut queue, mut presenter) = Device::validation();
 let frame = presenter.acquire()?;
-let done = present(&mut queue, &mut presenter, frame, |encoder, color| {
-    encoder.begin_render(RenderDesc {
+let done = present(&mut queue, &mut presenter, frame, |color| {
+    vec![Command::Render(RenderPass {
         color,
         depth: None,
         clear: [0.1, 0.2, 0.3, 1.0],
-    })?.end();
-    Ok(())
+        draws: vec![],
+    })]
 })?;
 assert_eq!(presenter.close(), Err(CloseError::Lease(LeaseError::Busy)));
 done.wait()?;

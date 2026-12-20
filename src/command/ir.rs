@@ -63,10 +63,28 @@ impl<B: Backend> ColorTarget<'_, B> {
     }
 }
 
-pub struct RenderDesc<'a, 'scope, B: Backend> {
+pub struct RenderPass<'scope, B: Backend> {
     pub color: ColorTarget<'scope, B>,
-    pub depth: Option<&'a Texture<B>>,
+    pub depth: Option<Texture<B>>,
     pub clear: [f64; 4],
+    pub draws: Vec<Draw<B>>,
+}
+
+pub enum Command<'scope, B: Backend> {
+    CopyBuffer {
+        src: Buffer<B>,
+        offset: u64,
+        dst: Buffer<B>,
+    },
+    CopyToTexture {
+        src: Buffer<B>,
+        offset: u64,
+        dst: Texture<B>,
+        pitch: u32,
+    },
+    Barrier(Buffer<B>),
+    Transition(Texture<B>),
+    Render(RenderPass<'scope, B>),
 }
 
 pub enum Attachment<B: Backend> {

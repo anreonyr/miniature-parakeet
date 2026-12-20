@@ -151,15 +151,30 @@ impl<B: Backend> Cube<B> {
         })?;
         queue.write_buffer(&staging, 0, &staged)?;
 
-        let mut upload = CommandEncoder::new(device);
-        upload.copy_buffer(&staging, 0, &vertices)?;
-        upload.copy_buffer(&staging, index_offset, &indices)?;
-        upload.copy_to_texture(&staging, pixel_offset, &texture, TEXTURE_SIZE * 4)?;
-        upload.barrier(&vertices)?;
-        upload.barrier(&indices)?;
-        upload.transition(&texture)?;
-        let commands = upload.finish()?;
-        drop(staging);
+        let commands = CommandBuffer::compile(
+            device,
+            [
+                Command::CopyBuffer {
+                    src: staging.clone(),
+                    offset: 0,
+                    dst: vertices.clone(),
+                },
+                Command::CopyBuffer {
+                    src: staging.clone(),
+                    offset: index_offset,
+                    dst: indices.clone(),
+                },
+                Command::CopyToTexture {
+                    src: staging,
+                    offset: pixel_offset,
+                    dst: texture.clone(),
+                    pitch: TEXTURE_SIZE * 4,
+                },
+                Command::Barrier(vertices.clone()),
+                Command::Barrier(indices.clone()),
+                Command::Transition(texture.clone()),
+            ],
+        )?;
         queue.submit(commands)?.wait()?;
         queue.collect()?;
 
@@ -200,24 +215,19 @@ impl<B: Backend> Cube<B> {
         Ok(slot)
     }
 
-    fn record<'s>(
-        &self,
-        encoder: &mut CommandEncoder<'s, B>,
-        color: ColorTarget<'s, B>,
-        slot: usize,
-    ) -> Result<(), CommandError> {
-        let mut pass = encoder.begin_render(RenderDesc {
+    fn scene<'s>(&self, color: ColorTarget<'s, B>, slot: usize) -> Command<'s, B> {
+        Command::Render(RenderPass {
             color,
-            depth: Some(&self.slots[slot].depth),
+            depth: Some(self.slots[slot].depth.clone()),
             clear: CLEAR_COLOR,
-        })?;
-        pass.bind_pipeline(&self.pipeline)?;
-        pass.bind_resources(&self.slots[slot].bindings)?;
-        pass.bind_vertex_buffer(&self.vertices)?;
-        pass.bind_index_buffer(&self.indices)?;
-        pass.draw_indexed(self.index_count)?;
-        pass.end();
-        Ok(())
+            draws: vec![
+                Draw::Pipeline(self.pipeline.clone()),
+                Draw::Resources(self.slots[slot].bindings.clone()),
+                Draw::Vertices(self.vertices.clone()),
+                Draw::Indices(self.indices.clone()),
+                Draw::Indexed(self.index_count),
+            ],
+        })
     }
 
     fn render_frame(
@@ -228,8 +238,8 @@ impl<B: Backend> Cube<B> {
     ) -> AppResult<()> {
         let frame = presenter.acquire()?;
         let slot = self.prepare_next_slot(queue, elapsed)?;
-        let done = present(queue, presenter, frame, |encoder, color| {
-            self.record(encoder, color, slot)
+        let done = present(queue, presenter, frame, |color| {
+            vec![self.scene(color, slot)]
         })?;
         self.slots[slot].in_flight = Some(done);
         Ok(())
@@ -244,9 +254,8 @@ impl<B: Backend> Cube<B> {
         elapsed: f32,
     ) -> AppResult<()> {
         let slot = self.prepare_next_slot(queue, elapsed)?;
-        let mut encoder = CommandEncoder::new(device);
-        self.record(&mut encoder, target.into(), slot)?;
-        self.slots[slot].in_flight = Some(queue.submit(encoder.finish()?)?);
+        let commands = CommandBuffer::compile(device, [self.scene(target.into(), slot)])?;
+        self.slots[slot].in_flight = Some(queue.submit(commands)?);
         Ok(())
     }
 }

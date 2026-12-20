@@ -1,11 +1,15 @@
-//! Non-generic state machine for binding slots and scoped `RenderPass` guard.
+//! Non-generic state machine for binding slots and pure render-pass compiler.
 mod pipeline;
 
-use super::{CommandEncoder, CommandError, Draw, Pass};
+use super::{
+    ir::{Draw, Pass, RenderPass},
+    trace::{RecordingEvent, Trace},
+    CommandError,
+};
 use crate::{
     backend::Backend,
-    device::{Bindings, Buffer, BufferUsage, Format, Pipeline, Slot},
-    resource::Resource,
+    device::{BufferUsage, Device, Format, Slot, TextureUsage},
+    resource::{Action, Resource},
 };
 use pipeline::{PipelineSlot, PipelineSpec};
 use thiserror::Error;
@@ -97,113 +101,115 @@ impl PassState {
     }
 }
 
-pub struct RenderPass<'a, 'scope, B: Backend> {
-    encoder: &'a mut CommandEncoder<'scope, B>,
-    state: PassState,
-    record: Option<Pass<B>>,
-}
-
-impl<'a, 'scope, B: Backend> RenderPass<'a, 'scope, B> {
-    pub(super) fn new(
-        encoder: &'a mut CommandEncoder<'scope, B>,
-        format: Format,
-        depth: bool,
-        record: Pass<B>,
-    ) -> Self {
-        Self {
-            encoder,
-            state: PassState::new(format, depth),
-            record: Some(record),
-        }
+fn ensure_owned<B: Backend>(device: &Device<B>, resource: &Resource) -> Result<(), CommandError> {
+    if device.owns(resource) {
+        Ok(())
+    } else {
+        Err(CommandError::ForeignDevice)
     }
 }
 
-impl<B: Backend> RenderPass<'_, '_, B> {
-    fn push(&mut self, draw: Draw<B>) {
-        if let Some(record) = self.record.as_mut() {
-            record.draws.push(draw);
+pub(super) fn compile_pass<B: Backend>(
+    device: &Device<B>,
+    trace: &mut Trace,
+    op_index: usize,
+    pass: RenderPass<'_, B>,
+) -> Result<Pass<B>, CommandError> {
+    if !pass.color.valid_color {
+        return Err(CommandError::InvalidColorTarget);
+    }
+    if !pass.clear.iter().all(|x| x.is_finite()) {
+        return Err(CommandError::InvalidClearColor);
+    }
+    ensure_owned(device, &pass.color.resource)?;
+    if let Some(depth) = &pass.depth {
+        ensure_owned(device, &depth.inner)?;
+        if depth.desc.usage != TextureUsage::Depth
+            || (depth.desc.width, depth.desc.height) != pass.color.size
+        {
+            return Err(CommandError::InvalidDepthAttachment);
+        }
+    }
+    let depth_event = pass
+        .depth
+        .as_ref()
+        .map(|depth| (&depth.inner, RecordingEvent::Use(Action::WriteFull)));
+    trace.record(
+        op_index,
+        [(&pass.color.resource, RecordingEvent::Use(Action::WriteFull))]
+            .into_iter()
+            .chain(depth_event),
+    )?;
+
+    let mut state = PassState::new(pass.color.format, pass.depth.is_some());
+    for draw in &pass.draws {
+        match draw {
+            Draw::Pipeline(pipeline) => {
+                ensure_owned(device, &pipeline.inner)?;
+                state.bind_pipeline(PipelineSpec {
+                    color: pipeline.color,
+                    depth: pipeline.depth,
+                    stride: pipeline.stride,
+                    layout: pipeline.layout.clone(),
+                })?;
+                trace.keep(&pipeline.inner);
+            }
+            Draw::Resources(bindings) => {
+                ensure_owned(device, &bindings.inner)?;
+                let reads = bindings
+                    .resources
+                    .iter()
+                    .filter_map(|binding| binding.read_resource().cloned())
+                    .collect();
+                state.bind_resources(&bindings.layout, reads)?;
+                trace.keep(&bindings.inner);
+                for binding in bindings.resources.iter() {
+                    trace.keep(binding.resource());
+                }
+            }
+            Draw::Vertices(buffer) => {
+                ensure_owned(device, &buffer.inner)?;
+                if buffer.desc.usage != BufferUsage::Vertex {
+                    return Err(CommandError::NotVertexBuffer);
+                }
+                state.bind_vertices(BufferSlot {
+                    resource: buffer.inner.clone(),
+                    size: buffer.desc.size,
+                });
+                trace.keep(&buffer.inner);
+            }
+            Draw::Indices(buffer) => {
+                ensure_owned(device, &buffer.inner)?;
+                if buffer.desc.usage != BufferUsage::Index {
+                    return Err(CommandError::NotIndexBuffer);
+                }
+                state.bind_indices(BufferSlot {
+                    resource: buffer.inner.clone(),
+                    size: buffer.desc.size,
+                });
+                trace.keep(&buffer.inner);
+            }
+            Draw::Indexed(count) => {
+                let reads = state.draw_reads(*count)?;
+                if *count > 0 {
+                    trace.record(
+                        op_index,
+                        [reads.vertices, reads.indices]
+                            .into_iter()
+                            .chain(reads.bindings.iter())
+                            .map(|resource| (resource, RecordingEvent::Use(Action::Read))),
+                    )?;
+                }
+            }
         }
     }
 
-    pub fn bind_pipeline(&mut self, pipeline: &Pipeline<B>) -> Result<(), CommandError> {
-        self.encoder.own(&pipeline.inner)?;
-        self.state.bind_pipeline(PipelineSpec {
-            color: pipeline.color,
-            depth: pipeline.depth,
-            stride: pipeline.stride,
-            layout: pipeline.layout.clone(),
-        })?;
-        self.encoder.keep(&pipeline.inner);
-        self.push(Draw::Pipeline(pipeline.clone()));
-        Ok(())
-    }
-
-    pub fn bind_resources(&mut self, bindings: &Bindings<B>) -> Result<(), CommandError> {
-        self.encoder.own(&bindings.inner)?;
-        let reads = bindings
-            .resources
-            .iter()
-            .filter_map(|binding| binding.read_resource().cloned())
-            .collect();
-        self.state.bind_resources(&bindings.layout, reads)?;
-        self.encoder.keep(&bindings.inner);
-        for binding in bindings.resources.iter() {
-            self.encoder.keep(binding.resource());
-        }
-        self.push(Draw::Resources(bindings.clone()));
-        Ok(())
-    }
-
-    pub fn bind_vertex_buffer(&mut self, buffer: &Buffer<B>) -> Result<(), CommandError> {
-        self.encoder.own(&buffer.inner)?;
-        if buffer.desc.usage != BufferUsage::Vertex {
-            return Err(CommandError::NotVertexBuffer);
-        }
-        self.state.bind_vertices(BufferSlot {
-            resource: buffer.inner.clone(),
-            size: buffer.desc.size,
-        });
-        self.encoder.keep(&buffer.inner);
-        self.push(Draw::Vertices(buffer.clone()));
-        Ok(())
-    }
-
-    pub fn bind_index_buffer(&mut self, buffer: &Buffer<B>) -> Result<(), CommandError> {
-        self.encoder.own(&buffer.inner)?;
-        if buffer.desc.usage != BufferUsage::Index {
-            return Err(CommandError::NotIndexBuffer);
-        }
-        self.state.bind_indices(BufferSlot {
-            resource: buffer.inner.clone(),
-            size: buffer.desc.size,
-        });
-        self.encoder.keep(&buffer.inner);
-        self.push(Draw::Indices(buffer.clone()));
-        Ok(())
-    }
-
-    pub fn draw_indexed(&mut self, count: u32) -> Result<(), CommandError> {
-        let reads = self.state.draw_reads(count)?;
-        if count > 0 {
-            self.encoder.record_reads(
-                [reads.vertices, reads.indices]
-                    .into_iter()
-                    .chain(reads.bindings.iter()),
-            )?;
-        }
-        self.push(Draw::Indexed(count));
-        Ok(())
-    }
-
-    pub fn end(self) {}
-}
-
-impl<B: Backend> Drop for RenderPass<'_, '_, B> {
-    fn drop(&mut self) {
-        if let Some(record) = self.record.take() {
-            self.encoder.push_pass(record);
-        }
-    }
+    Ok(Pass {
+        color: pass.color.attachment,
+        depth: pass.depth,
+        clear: pass.clear,
+        draws: pass.draws,
+    })
 }
 
 #[cfg(test)]

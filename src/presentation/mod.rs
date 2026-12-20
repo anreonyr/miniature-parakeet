@@ -5,7 +5,7 @@ mod tests;
 
 use crate::{
     backend::{Backend, Display, DisplayError},
-    command::{ColorTarget, CommandEncoder, CommandError},
+    command::{ColorTarget, Command, CommandBuffer, CommandError},
     device::{Device, Format},
     queue::{Completion, Queue, SubmitError, TimelineError},
 };
@@ -103,36 +103,37 @@ impl<B: Backend> Presenter<B> {
     }
 }
 
-/// Records commands targeting `frame`, submits them, and presents the frame.
+/// Builds commands targeting `frame`, compiles and submits them, and presents the frame.
 ///
-/// A frame's `ColorTarget` is scoped to the recording closure and cannot escape into
-/// an offscreen `CommandEncoder`:
+/// A frame's `ColorTarget` is scoped to the builder closure and cannot escape into
+/// an offscreen `CommandBuffer::compile`:
 ///
 /// ```compile_fail
 /// use gpu::*;
 /// let (device, mut queue, mut presenter) = Device::validation();
-/// let mut escaped = CommandEncoder::new(&device);
 /// let frame = presenter.acquire().unwrap();
-/// let _ = present(&mut queue, &mut presenter, frame, |_, color| {
-///     escaped
-///         .begin_render(RenderDesc {
+/// let _ = present(&mut queue, &mut presenter, frame, |color| {
+///     let _ = CommandBuffer::compile(
+///         &device,
+///         [Command::Render(RenderPass {
 ///             color,
 ///             depth: None,
 ///             clear: [0.0; 4],
-///         })?
-///         .end();
-///     Ok(())
+///             draws: vec![],
+///         })],
+///     );
+///     vec![]
 /// });
 /// ```
 pub fn present<B, F>(
     queue: &mut Queue<B>,
     presenter: &mut Presenter<B>,
     frame: Frame<B>,
-    record: F,
+    build: F,
 ) -> Result<Completion, PresentError>
 where
     B: Backend,
-    F: for<'f> FnOnce(&mut CommandEncoder<'f, B>, ColorTarget<'f, B>) -> Result<(), CommandError>,
+    F: for<'f> FnOnce(ColorTarget<'f, B>) -> Vec<Command<'f, B>>,
 {
     if !queue.device().owns(frame.target()) {
         return Err(SubmitError::ForeignDevice.into());
@@ -140,9 +141,11 @@ where
     if !presenter.owns(&frame) {
         return Err(PresentError::ForeignPresenter);
     }
-    let mut encoder = CommandEncoder::scoped(queue.device());
-    record(&mut encoder, frame.color_target())?;
-    let commands = encoder.finish_present(frame.target())?;
+    let commands = CommandBuffer::compile_present(
+        queue.device(),
+        frame.target(),
+        build(frame.color_target()),
+    )?;
     queue.collect().map_err(SubmitError::from)?;
     let done = queue.submit_retained(commands, Some(frame.retain_display()))?;
     presenter.last = Some(done.clone());

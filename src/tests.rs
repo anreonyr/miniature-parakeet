@@ -1,6 +1,6 @@
 use crate::{
     backend::DisplayError,
-    command::{CommandEncoder, CommandError, PassError, RecordingError, RenderDesc},
+    command::{Command, CommandBuffer, CommandError, Draw, PassError, RecordingError, RenderPass},
     device::{
         Attribute, Binding, Buffer, BufferDesc, BufferUsage, Device as D, DeviceError, Format,
         Pipeline, PipelineDesc, Slot, Texture, TextureDesc, TextureUsage,
@@ -55,12 +55,13 @@ fn pipeline(d: &Device, l: &[Slot]) -> Pipeline<Validator> {
     .unwrap()
 }
 
-fn render(color: &Texture<Validator>) -> RenderDesc<'_, 'static, Validator> {
-    RenderDesc {
+fn clear_pass(color: &Texture<Validator>) -> Command<'static, Validator> {
+    Command::Render(RenderPass {
         color: color.into(),
         depth: None,
         clear: [0.; 4],
-    }
+        draws: vec![],
+    })
 }
 
 fn present_clear(
@@ -68,14 +69,13 @@ fn present_clear(
     s: &mut Presenter,
     frame: Frame<Validator>,
 ) -> Result<Completion, PresentError> {
-    present(q, s, frame, |e, color| {
-        e.begin_render(RenderDesc {
+    present(q, s, frame, |color| {
+        vec![Command::Render(RenderPass {
             color,
             depth: None,
             clear: [0.; 4],
-        })?
-        .end();
-        Ok(())
+            draws: vec![],
+        })]
     })
 }
 
@@ -92,7 +92,7 @@ fn foreign_device() {
     let (d, mut q, _) = model();
     let (other, _, _) = model();
     assert!(matches!(
-        q.submit(CommandEncoder::new(&other).finish().unwrap()),
+        q.submit(CommandBuffer::compile(&other, []).unwrap()),
         Err(SubmitError::ForeignDevice)
     ));
     assert!(matches!(
@@ -100,7 +100,7 @@ fn foreign_device() {
         Err(WriteError::Command(CommandError::ForeignDevice))
     ));
     assert!(matches!(
-        CommandEncoder::new(&d).begin_render(render(&tex(&other, TextureUsage::Color))),
+        CommandBuffer::compile(&d, [clear_pass(&tex(&other, TextureUsage::Color))]),
         Err(CommandError::ForeignDevice)
     ));
 }
@@ -152,53 +152,87 @@ fn layout_and_draw_validation() -> TestResult<()> {
     ));
     let b = d.create_bindings(&p, vec![Binding::Uniform(buf(&d, BufferUsage::Uniform))])?;
     let target = tex(&d, TextureUsage::Color);
-    let mut e = CommandEncoder::new(&d);
-    let mut pass = e.begin_render(render(&target))?;
+    let compile_draws = |draws| {
+        CommandBuffer::compile(
+            &d,
+            [Command::Render(RenderPass {
+                color: (&target).into(),
+                depth: None,
+                clear: [0.; 4],
+                draws,
+            })],
+        )
+    };
     assert_eq!(
-        pass.draw_indexed(3),
-        Err(CommandError::Pass(PassError::MissingPipeline))
+        compile_draws(vec![Draw::Indexed(3)]).err(),
+        Some(CommandError::Pass(PassError::MissingPipeline))
     );
-    pass.bind_pipeline(&pipeline(&d, &[]))?;
     assert_eq!(
-        pass.bind_resources(&b),
-        Err(CommandError::Pass(PassError::IncompatibleBindingLayout))
+        compile_draws(vec![
+            Draw::Pipeline(pipeline(&d, &[])),
+            Draw::Resources(b.clone()),
+        ])
+        .err(),
+        Some(CommandError::Pass(PassError::IncompatibleBindingLayout))
     );
-    pass.bind_pipeline(&pipeline(&d, &l))?;
     assert_eq!(
-        pass.draw_indexed(3),
-        Err(CommandError::Pass(PassError::MissingBindings))
+        compile_draws(vec![Draw::Pipeline(pipeline(&d, &l)), Draw::Indexed(3)]).err(),
+        Some(CommandError::Pass(PassError::MissingBindings))
     );
-    pass.bind_resources(&b)?;
     assert_eq!(
-        pass.draw_indexed(3),
-        Err(CommandError::Pass(PassError::VerticesTooShort))
+        compile_draws(vec![
+            Draw::Pipeline(pipeline(&d, &l)),
+            Draw::Resources(b.clone()),
+            Draw::Indexed(3),
+        ])
+        .err(),
+        Some(CommandError::Pass(PassError::VerticesTooShort))
     );
-    pass.bind_vertex_buffer(&buf(&d, BufferUsage::Vertex))?;
     assert_eq!(
-        pass.draw_indexed(3),
-        Err(CommandError::Pass(PassError::IndicesTooShort))
+        compile_draws(vec![
+            Draw::Pipeline(pipeline(&d, &l)),
+            Draw::Resources(b.clone()),
+            Draw::Vertices(buf(&d, BufferUsage::Vertex)),
+            Draw::Indexed(3),
+        ])
+        .err(),
+        Some(CommandError::Pass(PassError::IndicesTooShort))
     );
-    pass.bind_index_buffer(&buf(&d, BufferUsage::Index))?;
     assert_eq!(
-        pass.draw_indexed(33),
-        Err(CommandError::Pass(PassError::IndicesTooShort))
+        compile_draws(vec![
+            Draw::Pipeline(pipeline(&d, &l)),
+            Draw::Resources(b.clone()),
+            Draw::Vertices(buf(&d, BufferUsage::Vertex)),
+            Draw::Indices(buf(&d, BufferUsage::Index)),
+            Draw::Indexed(33),
+        ])
+        .err(),
+        Some(CommandError::Pass(PassError::IndicesTooShort))
     );
-    pass.draw_indexed(3)?;
-    pass.end();
-    e.finish()?;
+    compile_draws(vec![
+        Draw::Pipeline(pipeline(&d, &l)),
+        Draw::Resources(b),
+        Draw::Vertices(buf(&d, BufferUsage::Vertex)),
+        Draw::Indices(buf(&d, BufferUsage::Index)),
+        Draw::Indexed(3),
+    ])?;
     Ok(())
 }
 
 #[test]
 fn invalid_pass() {
     let (d, _, _) = model();
-    let mut e = CommandEncoder::new(&d);
     let t = tex(&d, TextureUsage::Color);
     assert!(matches!(
-        e.begin_render(RenderDesc {
-            depth: Some(&t),
-            ..render(&t)
-        }),
+        CommandBuffer::compile(
+            &d,
+            [Command::Render(RenderPass {
+                color: (&t).into(),
+                depth: Some(t.clone()),
+                clear: [0.; 4],
+                draws: vec![],
+            })]
+        ),
         Err(CommandError::InvalidDepthAttachment)
     ));
 }
@@ -209,28 +243,65 @@ fn transfer_protocol() -> TestResult<()> {
     let src = buf(&d, BufferUsage::Staging);
     let v = buf(&d, BufferUsage::Vertex);
     let t = tex(&d, TextureUsage::Sampled);
-    let mut e = CommandEncoder::new(&d);
-    e.copy_buffer(&src, 0, &v)?;
     assert!(matches!(
-        e.finish(),
+        CommandBuffer::compile(
+            &d,
+            [Command::CopyBuffer {
+                src: src.clone(),
+                offset: 0,
+                dst: v.clone(),
+            }]
+        ),
         Err(CommandError::Recording(RecordingError::UnfinishedUpload))
     ));
-    let mut e = CommandEncoder::new(&d);
-    e.copy_buffer(&src, 0, &v)?;
     assert_eq!(
-        e.transition(&t),
-        Err(CommandError::Recording(RecordingError::NoPendingUpload))
+        CommandBuffer::compile(
+            &d,
+            [
+                Command::CopyBuffer {
+                    src: src.clone(),
+                    offset: 0,
+                    dst: v.clone(),
+                },
+                Command::Transition(t.clone()),
+            ]
+        )
+        .err(),
+        Some(CommandError::Recording(RecordingError::NoPendingUpload))
     );
-    e.barrier(&v)?;
-    e.copy_to_texture(&src, 0, &t, 16)?;
-    e.transition(&t)?;
-    assert!(q.submit(e.finish()?).is_err());
+    let upload = CommandBuffer::compile(
+        &d,
+        [
+            Command::CopyBuffer {
+                src: src.clone(),
+                offset: 0,
+                dst: v.clone(),
+            },
+            Command::Barrier(v.clone()),
+            Command::CopyToTexture {
+                src: src.clone(),
+                offset: 0,
+                dst: t.clone(),
+                pitch: 16,
+            },
+            Command::Transition(t),
+        ],
+    )?;
+    assert!(q.submit(upload).is_err());
     assert_eq!(b.barriers.get(), 2);
     q.write_buffer(&src, 0, &[0; 64])?;
-    let mut e = CommandEncoder::new(&d);
-    e.copy_buffer(&src, 0, &v)?;
-    e.barrier(&v)?;
-    q.submit(e.finish()?)?;
+    let retry = CommandBuffer::compile(
+        &d,
+        [
+            Command::CopyBuffer {
+                src,
+                offset: 0,
+                dst: v.clone(),
+            },
+            Command::Barrier(v.clone()),
+        ],
+    )?;
+    q.submit(retry)?;
     assert!(q.access(&v.inner).is_initialized());
     Ok(())
 }
@@ -324,20 +395,27 @@ fn failure_before_and_after_acceptance() -> TestResult<()> {
 fn binding_without_draw_is_not_a_read() -> TestResult<()> {
     let (d, mut q, _) = model();
     let target = tex(&d, TextureUsage::Color);
-    let mut e = CommandEncoder::new(&d);
-    let mut pass = e.begin_render(render(&target))?;
-    pass.bind_vertex_buffer(&buf(&d, BufferUsage::Vertex))?;
-    pass.bind_index_buffer(&buf(&d, BufferUsage::Index))?;
-    pass.end();
-    q.submit(e.finish()?)?.wait()?;
+    let cmd = CommandBuffer::compile(
+        &d,
+        [Command::Render(RenderPass {
+            color: (&target).into(),
+            depth: None,
+            clear: [0.; 4],
+            draws: vec![
+                Draw::Vertices(buf(&d, BufferUsage::Vertex)),
+                Draw::Indices(buf(&d, BufferUsage::Index)),
+            ],
+        })],
+    )?;
+    q.submit(cmd)?.wait()?;
     Ok(())
 }
 
 #[test]
 fn waiting_later_retires_prefix() -> TestResult<()> {
     let (d, mut q, _) = model();
-    let a = q.submit(CommandEncoder::new(&d).finish()?)?;
-    let b = q.submit(CommandEncoder::new(&d).finish()?)?;
+    let a = q.submit(CommandBuffer::compile(&d, [])?)?;
+    let b = q.submit(CommandBuffer::compile(&d, [])?)?;
     b.wait()?;
     assert!(a.is_complete()?);
     q.collect()?;
@@ -396,30 +474,48 @@ fn overwritten_bindings_and_access_transitions() -> TestResult<()> {
     let p = pipeline(&d, &[Slot::Uniform(16)]);
     let group = d.create_bindings(&p, vec![Binding::Uniform(u.clone())])?;
     let t = tex(&d, TextureUsage::Color);
-    let mut e = CommandEncoder::new(&d);
-    let mut pass = e.begin_render(render(&t))?;
-    pass.bind_pipeline(&p)?;
-    pass.bind_resources(
-        &d.create_bindings(&p, vec![Binding::Uniform(buf(&d, BufferUsage::Uniform))])?,
+    let draw = CommandBuffer::compile(
+        &d,
+        [Command::Render(RenderPass {
+            color: (&t).into(),
+            depth: None,
+            clear: [0.; 4],
+            draws: vec![
+                Draw::Pipeline(p.clone()),
+                Draw::Resources(
+                    d.create_bindings(&p, vec![Binding::Uniform(buf(&d, BufferUsage::Uniform))])?,
+                ),
+                Draw::Vertices(buf(&d, BufferUsage::Vertex)),
+                Draw::Indices(buf(&d, BufferUsage::Index)),
+                Draw::Resources(group),
+                Draw::Vertices(v.clone()),
+                Draw::Indices(i.clone()),
+                Draw::Indexed(3),
+            ],
+        })],
     )?;
-    pass.bind_vertex_buffer(&buf(&d, BufferUsage::Vertex))?;
-    pass.bind_index_buffer(&buf(&d, BufferUsage::Index))?;
-    pass.bind_resources(&group)?;
-    pass.bind_vertex_buffer(&v)?;
-    pass.bind_index_buffer(&i)?;
-    pass.draw_indexed(3)?;
-    pass.end();
-    let draw = e.finish()?;
     q.write_buffer(&src, 0, &[0; 64])?;
     q.write_buffer(&u, 0, &[1; 64])?;
-    let mut upload = CommandEncoder::new(&d);
-    upload.copy_buffer(&src, 0, &v)?;
-    upload.copy_buffer(&src, 0, &i)?;
     let dummy = tex(&d, TextureUsage::Color);
-    upload.begin_render(render(&dummy))?.end();
-    upload.barrier(&v)?;
-    upload.barrier(&i)?;
-    q.submit(upload.finish()?)?;
+    let upload = CommandBuffer::compile(
+        &d,
+        [
+            Command::CopyBuffer {
+                src: src.clone(),
+                offset: 0,
+                dst: v.clone(),
+            },
+            Command::CopyBuffer {
+                src: src.clone(),
+                offset: 0,
+                dst: i.clone(),
+            },
+            clear_pass(&dummy),
+            Command::Barrier(v),
+            Command::Barrier(i),
+        ],
+    )?;
+    q.submit(upload)?;
     assert!(b
         .trace
         .borrow()
@@ -487,10 +583,18 @@ fn upload_without_draw() -> TestResult<()> {
     let (d, mut q, _) = model();
     let src = buf(&d, BufferUsage::Staging);
     let t = tex(&d, TextureUsage::Sampled);
-    let mut e = CommandEncoder::new(&d);
-    e.copy_to_texture(&src, 0, &t, 16)?;
-    e.transition(&t)?;
-    let c = e.finish()?;
+    let c = CommandBuffer::compile(
+        &d,
+        [
+            Command::CopyToTexture {
+                src: src.clone(),
+                offset: 0,
+                dst: t.clone(),
+                pitch: 16,
+            },
+            Command::Transition(t.clone()),
+        ],
+    )?;
     assert!(!q.access(&t.inner).is_initialized());
     assert_eq!(q.access(&t.inner), Access::Empty);
     q.write_buffer(&src, 0, &[1; 64])?;
@@ -529,11 +633,7 @@ fn same_texture_two_submissions() -> TestResult<()> {
     let (d, mut q, _) = model();
     let t = tex(&d, TextureUsage::Color);
     let weak = t.raw_weak();
-    let record = || -> TestResult<_> {
-        let mut e = CommandEncoder::new(&d);
-        e.begin_render(render(&t))?.end();
-        Ok(e.finish()?)
-    };
+    let record = || CommandBuffer::compile(&d, [clear_pass(&t)]);
     let a = q.submit(record()?)?;
     let b = q.submit(record()?)?;
     drop(t);
@@ -560,36 +660,83 @@ fn display_busy_after_wait() -> TestResult<()> {
 }
 
 #[test]
-fn two_encoders_share_identity_but_not_uploads() -> TestResult<()> {
+fn two_compilations_share_identity_but_not_uploads() -> TestResult<()> {
     let (d, mut q, validator) = model();
     let src = buf(&d, BufferUsage::Staging);
     q.write_buffer(&src, 0, &[1; 64])?;
     let t = tex(&d, TextureUsage::Sampled);
     let alias = t.clone();
     let other = tex(&d, TextureUsage::Sampled);
-    let mut a = CommandEncoder::new(&d);
-    let mut b = CommandEncoder::new(&d);
-    a.copy_to_texture(&src, 0, &t, 16)?;
     assert_eq!(
-        a.transition(&other),
-        Err(CommandError::Recording(RecordingError::NoPendingUpload))
+        CommandBuffer::compile(
+            &d,
+            [
+                Command::CopyToTexture {
+                    src: src.clone(),
+                    offset: 0,
+                    dst: t.clone(),
+                    pitch: 16,
+                },
+                Command::Transition(other),
+            ]
+        )
+        .err(),
+        Some(CommandError::Recording(RecordingError::NoPendingUpload))
     );
     assert_eq!(
-        b.transition(&alias),
-        Err(CommandError::Recording(RecordingError::NoPendingUpload))
+        CommandBuffer::compile(&d, [Command::Transition(alias.clone())]).err(),
+        Some(CommandError::Recording(RecordingError::NoPendingUpload))
     );
-    b.copy_to_texture(&src, 0, &alias, 16)?;
-    b.transition(&t)?;
-    q.submit(b.finish()?)?;
+    let b = CommandBuffer::compile(
+        &d,
+        [
+            Command::CopyToTexture {
+                src: src.clone(),
+                offset: 0,
+                dst: alias.clone(),
+                pitch: 16,
+            },
+            Command::Transition(t.clone()),
+        ],
+    )?;
+    q.submit(b)?;
     assert_eq!(q.access(&t.inner), Access::Read);
     assert_eq!(
-        a.copy_to_texture(&src, 0, &alias, 16),
-        Err(CommandError::Recording(
+        CommandBuffer::compile(
+            &d,
+            [
+                Command::CopyToTexture {
+                    src: src.clone(),
+                    offset: 0,
+                    dst: t.clone(),
+                    pitch: 16,
+                },
+                Command::CopyToTexture {
+                    src: src.clone(),
+                    offset: 0,
+                    dst: alias.clone(),
+                    pitch: 16,
+                },
+            ]
+        )
+        .err(),
+        Some(CommandError::Recording(
             RecordingError::PreviousUploadNeedsBarrier
         ))
     );
-    a.transition(&alias)?;
-    q.submit(a.finish()?)?;
+    let a = CommandBuffer::compile(
+        &d,
+        [
+            Command::CopyToTexture {
+                src,
+                offset: 0,
+                dst: t.clone(),
+                pitch: 16,
+            },
+            Command::Transition(alias),
+        ],
+    )?;
+    q.submit(a)?;
     let accesses: Vec<_> = validator
         .trace
         .borrow()
@@ -611,9 +758,7 @@ fn two_encoders_share_identity_but_not_uploads() -> TestResult<()> {
 fn readback_failure_keeps_published_state() -> TestResult<()> {
     let (d, mut q, _) = model();
     let color = tex(&d, TextureUsage::Color);
-    let mut e = CommandEncoder::new(&d);
-    e.begin_render(render(&color))?.end();
-    q.submit(e.finish()?)?;
+    q.submit(CommandBuffer::compile(&d, [clear_pass(&color)])?)?;
     assert!(matches!(
         q.read_rgba(&color),
         Err(ReadbackError::Backend(_))
