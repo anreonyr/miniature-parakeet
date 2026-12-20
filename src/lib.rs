@@ -27,8 +27,8 @@ pub use device::{
 
 // 3. Stage 2 — Execution timeline (`Queue`)
 pub use queue::{
-    AccessError, Completion, Queue, ReadbackError, SubmitError, TimelineError, WindowError,
-    WriteError,
+    AccessError, Completion, ForeignTimeline, LastUse, Queue, ReadbackError, SubmitError,
+    TimelineError, WindowError, WriteError,
 };
 
 // 4. Stage 3 — Display presentation (`Queue × Presenter`)

@@ -1,4 +1,5 @@
-//! Shared completion timeline encapsulating `Window`, pending fences, and `Completion`.
+//! One append authority and shared observers of a queue prefix.
+mod cross;
 #[cfg(test)]
 mod tests;
 mod window;
@@ -56,38 +57,24 @@ impl Shared {
         self.state.borrow().window
     }
 
-    fn observe(&self, serial: u64, wait: bool) -> Result<bool, TimelineError> {
-        let fence = {
-            let state = self.state.borrow();
-            match state.window.lookup(serial) {
-                Lookup::Completed => return Ok(true),
-                Lookup::Pending(index) => state.pending[index].fence.clone(),
-                Lookup::Unknown => return Err(WindowError::UnknownSubmission.into()),
-            }
-        };
-        if wait {
-            fence.wait()?
-        } else if !fence.poll()? {
-            return Ok(false);
+    fn fence(&self, serial: u64) -> Result<Option<Rc<dyn Fence>>, WindowError> {
+        let state = self.state.borrow();
+        match state.window.lookup(serial) {
+            Lookup::Completed => Ok(None),
+            Lookup::Pending(index) => Ok(Some(state.pending[index].fence.clone())),
+            Lookup::Unknown => Err(WindowError::UnknownSubmission),
         }
+    }
+
+    fn retire_prefix(&self, serial: u64) {
         let retired: Vec<Submission> = {
             let mut state = self.state.borrow_mut();
             let (next, count) = state.window.complete(serial);
             state.window = next;
             state.pending.drain(..count).collect()
         };
+        // Resource destructors can observe this timeline.
         drop(retired);
-        Ok(true)
-    }
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        for submission in self.state.get_mut().pending.drain(..) {
-            if submission.fence.wait().is_err() {
-                submission.fence.retire(submission.storage);
-            }
-        }
     }
 }
 
@@ -106,31 +93,51 @@ impl fmt::Debug for Completion {
 }
 
 impl Completion {
+    pub(super) fn covers(&self, other: &Self) -> Option<bool> {
+        Rc::ptr_eq(&self.shared, &other.shared).then_some(self.serial >= other.serial)
+    }
+
     pub fn wait(&self) -> Result<(), TimelineError> {
-        self.shared.observe(self.serial, true).map(|_| ())
+        self.shared.wait(self.serial)
     }
 
     pub fn is_complete(&self) -> Result<bool, TimelineError> {
-        self.shared.observe(self.serial, false)
+        self.shared.poll(self.serial)
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct Timeline(Rc<Shared>);
 
-impl Timeline {
-    pub(super) fn next_serial(&self) -> Result<u64, WindowError> {
-        self.0.window().next_serial()
-    }
+/// Exclusive append position. Existing completions may still retire a prefix.
+/// No serial is consumed until the backend accepts the work.
+pub(super) struct Position<'a> {
+    timeline: &'a mut Timeline,
+    serial: u64,
+}
 
-    pub(super) fn push(&self, serial: u64, fence: Rc<dyn Fence>, storage: Retained) -> Completion {
-        let mut state = self.0.state.borrow_mut();
-        state.window = state.window.push(serial);
+impl Position<'_> {
+    pub(super) fn publish(self, fence: Rc<dyn Fence>, storage: Retained) -> Completion {
+        let shared = &self.timeline.0;
+        let mut state = shared.state.borrow_mut();
+        // Read the current window, since completion may have advanced during submit.
+        state.window = state.window.push(self.serial);
         state.pending.push_back(Submission { fence, storage });
         Completion {
-            shared: self.0.clone(),
-            serial,
+            shared: shared.clone(),
+            serial: self.serial,
         }
+    }
+}
+
+impl Timeline {
+    pub(super) fn reserve(&mut self) -> Result<Position<'_>, WindowError> {
+        let serial = self.0.window().next_serial()?;
+        self.0.state.borrow_mut().pending.reserve(1);
+        Ok(Position {
+            timeline: self,
+            serial,
+        })
     }
 
     pub(super) fn pending(&self) -> usize {
@@ -140,7 +147,7 @@ impl Timeline {
     pub(super) fn collect(&self) -> Result<(), TimelineError> {
         if let Some(range) = self.0.window().uncompleted_serials() {
             for serial in range.rev() {
-                if self.0.observe(serial, false)? {
+                if self.0.poll(serial)? {
                     break;
                 }
             }
@@ -150,7 +157,6 @@ impl Timeline {
 
     pub(super) fn drain(&self) -> Result<(), TimelineError> {
         let target = self.0.window().latest();
-        self.0.observe(target, true)?;
-        Ok(())
+        self.0.wait(target)
     }
 }

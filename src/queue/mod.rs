@@ -1,18 +1,19 @@
 //! Single-timeline execution machine composing `Timeline` (`Window`) × `AccessTable` (`Access`).
 mod access;
+mod cross;
+mod last_use;
+pub use last_use::{ForeignTimeline, LastUse};
 #[cfg(test)]
 mod tests;
 mod timeline;
 
 use crate::{
     backend::{Backend, BackendError},
-    command::{CommandBuffer, CommandError},
-    device::{Buffer, Device, Format, Texture, TextureUsage},
-    resource::{Action, Keep},
+    command::CommandError,
+    device::Device,
 };
 use access::AccessTable;
 pub use access::{Access, AccessError, Dependency};
-use std::rc::Rc;
 use thiserror::Error;
 use timeline::Timeline;
 pub use timeline::{Completion, Retained, TimelineError, WindowError};
@@ -81,78 +82,8 @@ impl<B: Backend> Queue<B> {
         self.access.get(resource)
     }
 
-    /// Validates access transitions and serial reservation before dispatching to the backend.
-    pub(crate) fn submit_retained(
-        &mut self,
-        commands: CommandBuffer<B>,
-        extra: Option<Rc<dyn Keep>>,
-    ) -> Result<Completion, SubmitError> {
-        let transition = self.access.prepare(commands.trace.entries())?;
-        let serial = self.timeline.next_serial()?;
-        let fence = self
-            .device
-            .backend()
-            .submit(commands.raw, transition.dependencies())?;
-        self.access.commit(transition);
-        let retained = commands.trace.into_resources();
-        Ok(self
-            .timeline
-            .push(serial, fence, Retained::new(retained, extra)))
-    }
-
-    pub fn submit(&mut self, commands: CommandBuffer<B>) -> Result<Completion, SubmitError> {
-        if !self.device.same_device(&commands.device) {
-            return Err(SubmitError::ForeignDevice);
-        }
-        self.collect()?;
-        self.submit_retained(commands, None)
-    }
-
-    pub fn write_buffer(
-        &mut self,
-        buffer: &Buffer<B>,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<Completion, WriteError> {
-        let commands = CommandBuffer::compile_write(&self.device, buffer, offset, data)?;
-        Ok(self.submit(commands)?)
-    }
-
-    pub fn read_rgba(&mut self, texture: &Texture<B>) -> Result<Vec<u8>, ReadbackError> {
-        if !self.device.owns(&texture.inner) {
-            return Err(ReadbackError::ForeignDevice);
-        }
-        let readable = texture.desc.usage == TextureUsage::Color
-            && matches!(texture.desc.format, Format::Rgba8 | Format::Rgba8Srgb);
-        if !readable {
-            return Err(ReadbackError::NotReadableColorTarget);
-        }
-        self.drain()?;
-        let transition = self
-            .access
-            .prepare([(&texture.inner, &[(0, Action::Read)][..])])?;
-        let pixels = self
-            .device
-            .backend()
-            .read(texture, transition.dependencies()[0])?;
-        self.access.commit(transition);
-        Ok(pixels)
-    }
-
     pub fn pending(&self) -> usize {
         self.timeline.pending()
-    }
-
-    pub fn collect(&mut self) -> Result<(), TimelineError> {
-        self.timeline.collect()?;
-        self.access.prune();
-        Ok(())
-    }
-
-    pub fn drain(&mut self) -> Result<(), TimelineError> {
-        self.timeline.drain()?;
-        self.access.prune();
-        Ok(())
     }
 }
 

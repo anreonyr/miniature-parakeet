@@ -21,7 +21,7 @@ pub(super) enum Lease {
 pub(super) enum LeaseEvent {
     Acquire,
     Release,
-    Close { gpu_done: bool },
+    Close,
 }
 
 impl Lease {
@@ -40,9 +40,8 @@ impl Lease {
             (Closed, Acquire) => Err(LeaseError::Closed),
             (Acquired, Release) => Ok(Idle),
             (Idle | Closed, Release) => Ok(self),
-            (Closed, Close { .. }) => Ok(Closed),
-            (Idle, Close { gpu_done: true }) => Ok(Closed),
-            (Idle, Close { gpu_done: false }) | (Acquired, Close { .. }) => Err(LeaseError::Busy),
+            (Idle | Closed, Close) => Ok(Closed),
+            (Acquired, Close) => Err(LeaseError::Busy),
         }
     }
 }
@@ -56,40 +55,25 @@ mod tests {
         let idle = Lease::START;
         assert!(!idle.is_closed());
         assert_eq!(idle.successor(LeaseEvent::Release), Ok(Lease::Idle));
-        assert_eq!(
-            idle.successor(LeaseEvent::Close { gpu_done: false }),
-            Err(LeaseError::Busy)
-        );
+        assert_eq!(idle.successor(LeaseEvent::Close), Ok(Lease::Closed));
 
         let acquired = idle.successor(LeaseEvent::Acquire).unwrap();
         assert_eq!(
             acquired.successor(LeaseEvent::Acquire),
             Err(LeaseError::Busy)
         );
-        assert_eq!(
-            acquired.successor(LeaseEvent::Close { gpu_done: false }),
-            Err(LeaseError::Busy)
-        );
-        assert_eq!(
-            acquired.successor(LeaseEvent::Close { gpu_done: true }),
-            Err(LeaseError::Busy)
-        );
+        assert_eq!(acquired.successor(LeaseEvent::Close), Err(LeaseError::Busy));
 
         let released = acquired.successor(LeaseEvent::Release).unwrap();
         assert_eq!(released, Lease::Idle);
 
-        let closed = released
-            .successor(LeaseEvent::Close { gpu_done: true })
-            .unwrap();
+        let closed = released.successor(LeaseEvent::Close).unwrap();
         assert!(closed.is_closed());
         assert_eq!(
             closed.successor(LeaseEvent::Acquire),
             Err(LeaseError::Closed)
         );
         assert_eq!(closed.successor(LeaseEvent::Release), Ok(Lease::Closed));
-        assert_eq!(
-            closed.successor(LeaseEvent::Close { gpu_done: false }),
-            Ok(Lease::Closed)
-        );
+        assert_eq!(closed.successor(LeaseEvent::Close), Ok(Lease::Closed));
     }
 }

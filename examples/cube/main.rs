@@ -1,3 +1,5 @@
+mod render;
+
 use glam::{Mat4, Vec3};
 use gpu::{backend::Backend, *};
 use std::{sync::Arc, time::Instant};
@@ -59,7 +61,7 @@ struct FrameSlot<B: Backend> {
     uniform: Buffer<B>,
     depth: Texture<B>,
     bindings: Bindings<B>,
-    in_flight: Option<Completion>,
+    last: LastUse,
 }
 
 impl<B: Backend> FrameSlot<B> {
@@ -92,17 +94,8 @@ impl<B: Backend> FrameSlot<B> {
             uniform,
             depth,
             bindings,
-            in_flight: None,
+            last: LastUse::default(),
         })
-    }
-
-    fn wait_and_write(&mut self, queue: &mut Queue<B>, transform: Mat4) -> AppResult<()> {
-        if let Some(done) = self.in_flight.take() {
-            done.wait()?;
-        }
-        let cols = transform.to_cols_array();
-        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&cols))?;
-        Ok(())
     }
 }
 
@@ -205,16 +198,6 @@ impl<B: Backend> Cube<B> {
         })
     }
 
-    fn prepare_next_slot(&mut self, queue: &mut Queue<B>, elapsed: f32) -> AppResult<usize> {
-        let slot = self.next_slot;
-        let mvp = self.projection
-            * Mat4::from_rotation_x(-0.42)
-            * Mat4::from_rotation_y(elapsed * 0.85 + 0.55);
-        self.slots[slot].wait_and_write(queue, mvp)?;
-        self.next_slot ^= 1;
-        Ok(slot)
-    }
-
     fn scene<'s>(&self, color: ColorTarget<'s, B>, slot: usize) -> Command<'s, B> {
         Command::Render(RenderPass {
             color,
@@ -228,35 +211,6 @@ impl<B: Backend> Cube<B> {
                 Draw::Indexed(self.index_count),
             ],
         })
-    }
-
-    fn render_frame(
-        &mut self,
-        queue: &mut Queue<B>,
-        presenter: &mut Presenter<B>,
-        elapsed: f32,
-    ) -> AppResult<()> {
-        let frame = presenter.acquire()?;
-        let slot = self.prepare_next_slot(queue, elapsed)?;
-        let done = present(queue, presenter, frame, |color| {
-            vec![self.scene(color, slot)]
-        })?;
-        self.slots[slot].in_flight = Some(done);
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn render_offscreen(
-        &mut self,
-        device: &Device<B>,
-        queue: &mut Queue<B>,
-        target: &Texture<B>,
-        elapsed: f32,
-    ) -> AppResult<()> {
-        let slot = self.prepare_next_slot(queue, elapsed)?;
-        let commands = CommandBuffer::compile(device, [self.scene(target.into(), slot)])?;
-        self.slots[slot].in_flight = Some(queue.submit(commands)?);
-        Ok(())
     }
 }
 
@@ -349,3 +303,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod retry;

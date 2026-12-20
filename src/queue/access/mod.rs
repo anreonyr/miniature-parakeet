@@ -15,18 +15,26 @@ struct Tracked {
 #[derive(Default)]
 pub(in crate::queue) struct AccessTable(HashMap<ResourceId, Tracked>);
 
-pub(in crate::queue) struct AccessTransition {
+pub(in crate::queue) struct AccessTransition<'a> {
+    table: &'a mut AccessTable,
     dependencies: Vec<Dependency>,
     updates: Vec<(ResourceId, Weak<Record>, Access)>,
 }
 
-impl AccessTransition {
+impl AccessTransition<'_> {
     pub(in crate::queue) fn dependencies(&self) -> &[Dependency] {
         &self.dependencies
+    }
+
+    pub(in crate::queue) fn commit(self) {
+        for (id, alive, access) in self.updates {
+            self.table.0.insert(id, Tracked { alive, access });
+        }
     }
 }
 
 impl AccessTable {
+    #[cfg(test)]
     pub(in crate::queue) fn get(&self, resource: &Resource) -> Access {
         self.0
             .get(&resource.id())
@@ -34,14 +42,21 @@ impl AccessTable {
     }
 
     pub(in crate::queue) fn prepare<'a>(
-        &self,
+        &mut self,
         entries: impl IntoIterator<Item = (&'a Resource, &'a [(usize, Action)])>,
-    ) -> Result<AccessTransition, AccessError> {
+    ) -> Result<AccessTransition<'_>, AccessError> {
         let mut dependencies = Vec::new();
         let mut updates = Vec::new();
+        let mut new_entries = 0;
         for (resource, actions) in entries {
             let id = resource.id();
-            let mut access = self.get(resource);
+            let mut access = match self.0.get(&id) {
+                Some(tracked) => tracked.access,
+                None => {
+                    new_entries += 1;
+                    Access::Empty
+                }
+            };
             for &(op, action) in actions {
                 let (dependency, next) = access.step(id, op, action)?;
                 access = next;
@@ -50,17 +65,12 @@ impl AccessTable {
             updates.push((id, resource.downgrade(), access));
         }
         dependencies.sort_by_key(|dep| dep.op);
+        self.0.reserve(new_entries);
         Ok(AccessTransition {
+            table: self,
             dependencies,
             updates,
         })
-    }
-
-    pub(in crate::queue) fn commit(&mut self, transition: AccessTransition) {
-        for (id, alive, access) in transition.updates {
-            self.0.insert(id, Tracked { alive, access });
-        }
-        self.prune();
     }
 
     pub(in crate::queue) fn prune(&mut self) {

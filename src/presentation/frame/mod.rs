@@ -6,7 +6,6 @@ use crate::{
     backend::{Backend, Display, DisplayError, Image},
     command::ColorTarget,
     device::{Device, Format},
-    queue::TimelineError,
     resource::{Keep, Resource},
 };
 pub use lease::LeaseError;
@@ -34,20 +33,16 @@ impl<B: Backend> Owner<B> {
         Ok(acquired)
     }
 
-    pub(super) fn close(
-        &self,
-        gpu_done: impl FnOnce() -> Result<bool, TimelineError>,
-    ) -> Result<(), CloseError> {
+    pub(super) fn is_acquired(&self) -> bool {
+        self.lease.get() == Lease::Acquired
+    }
+
+    pub(super) fn close(&self) -> Result<(), CloseError> {
         let lease = self.lease.get();
         if lease.is_closed() {
             return Ok(());
         }
-        if lease == Lease::Acquired {
-            return Err(LeaseError::Busy.into());
-        }
-        let next = lease.successor(LeaseEvent::Close {
-            gpu_done: gpu_done()?,
-        })?;
+        let next = lease.successor(LeaseEvent::Close)?;
         self.display.close()?;
         self.lease.set(next);
         Ok(())
@@ -70,7 +65,7 @@ impl<B: Backend> Drop for Loan<B> {
 /// Unique acquisition. Moving it into `present` transfers return responsibility.
 /// Field order matters: `image` must drop before `loan` releases `Lease`.
 pub struct Frame<B: Backend> {
-    image: Option<Box<dyn Image>>,
+    image: Box<dyn Image>,
     loan: Loan<B>,
     target: Resource,
     native: Rc<B::Target>,
@@ -90,7 +85,7 @@ impl<B: Backend> Frame<B> {
         let raw = Rc::new(raw);
         let target = Resource::new(device.token(), raw.clone());
         Self {
-            image: Some(image),
+            image,
             loan: Loan {
                 owner: owner.clone(),
             },
@@ -122,8 +117,8 @@ impl<B: Backend> Frame<B> {
         &self.target
     }
 
-    pub(super) fn present(mut self) -> Result<(), DisplayError> {
-        self.image.take().ok_or(DisplayError::Closed)?.present()
+    pub(super) fn present(self) -> Result<(), DisplayError> {
+        self.image.present()
     }
 }
 
@@ -167,9 +162,9 @@ mod tests {
         let device_token = Rc::new(());
         let target = Resource::new(&device_token, Rc::new(()));
         let frame = Frame {
-            image: Some(Box::new(CheckImage {
+            image: Box::new(CheckImage {
                 owner: owner.clone(),
-            })),
+            }),
             loan: Loan {
                 owner: owner.clone(),
             },
